@@ -60,9 +60,11 @@ feature, so a core written against them runs on any handler. They are
   is `unsafe`. So `Std` does not change it: `seam_std::env::WritableEnv`
   does, made by an `unsafe fn new()` that carries `set_var`'s contract, and
   `!Send`, so it stays on the thread the promise was made for. It reads
-  the environment too, so it can serve the environment's effects in a root. It is the
-  only `unsafe` in seam: the workspace denies `unsafe_code`, every crate
-  but seam-std forbids it, and seam-std allows it on those items alone.
+  the environment too, so it can serve the environment's effects in a
+  root. The workspace denies `unsafe_code`, and every crate forbids it
+  but two, each allowing it only where it must: seam-std on those items,
+  and seam-ash (with its `ash` feature) for the Vulkan calls, every one of
+  which is `unsafe`.
 - `process`: `RunCommand`, and `SpawnChild`, an acquisition lending a
   running child to a scope: written to and read like a stream (stdin and
   stdout), with `ReadErr`, `CloseStdin`, `Wait`, `Kill` and `ChildId`.

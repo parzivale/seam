@@ -3,8 +3,8 @@
 //! rand's distributions, ranges, shuffles and samplers take an RNG. This
 //! crate makes seam's randomness one, so a core keeps its randomness in its
 //! bounds (`Perform<FillRandom>`) and still uses all of rand: on `Std` it
-//! is the system's randomness, on a `Sim` it is seeded and the same every
-//! run.
+//! is std's OS-seeded, non-cryptographic randomness, on a `Sim` it is
+//! seeded and the same every run.
 //!
 //! - [`rng`] borrows a capability as an RNG: each draw is a `FillRandom`.
 //! - [`seeded`] seeds one of rand's own generators from the capability,
@@ -13,10 +13,15 @@
 //!
 //! # Where the randomness comes from
 //!
-//! Anything that performs `FillRandom`: `Std` (the operating system's
-//! randomness) in a program, a seeded `Sim` in tests, or a root with either
-//! as a part. Tokio and smol have no randomness of their own; a program on
-//! them puts `Std` in its root for it.
+//! Anything that performs `FillRandom`: `Std` in a program, a seeded `Sim`
+//! in tests, or a root with either as a part. Tokio and smol have no
+//! randomness of their own; a program on them puts `Std` in its root for
+//! it.
+//!
+//! `Std`'s randomness is std's SipHash `RandomState`, keyed from the
+//! operating system: unpredictable enough for IDs that need only be unique,
+//! jitter and sampling, but not cryptographic. Do not use it for keys,
+//! secrets, tokens or anything else that must be unguessable.
 //!
 //! `FillRandom` never waits, so the RNG is sync even in async code: an
 //! async core bounds on `Perform<FillRandom>` (not its async form) and
@@ -61,9 +66,16 @@
 //!
 //! Through the `seam` crate, this crate is `seam::rand` (feature `rand`).
 //!
+//! # Features
+//!
+//! | Feature | Default | Gives |
+//! |---|---|---|
+//! | `std_rng` | no | rand's `std_rng`, for `rngs::StdRng`. This crate already turns it on for rand, so the feature currently changes nothing: `StdRng` is always here |
+//!
 //! # Notes
 //! The RNG is not marked `CryptoRng`: whether seam's randomness is fit for
-//! cryptography depends on the handler (a `Sim`'s is not).
+//! cryptography depends on the handler (a `Sim`'s is not, and
+//! neither is `Std`'s).
 //!
 //! Cores should not call rand's `rng()`, `random()` or `make_rng()`, which
 //! read the system directly; seam's `templates/clippy.toml` bans them.
@@ -123,7 +135,7 @@ where
 
 /// One of rand's generators (`R`), seeded from `c` with one `FillRandom`.
 /// After that it draws with no effects at all; under a `Sim` its numbers
-/// follow from the `Sim`'s seed. With the `std_rng` feature,
+/// follow from the `Sim`'s seed. For example,
 /// `seeded::<rand::rngs::StdRng, _>(c)`.
 pub fn seeded<R, C>(c: &mut C) -> R
 where

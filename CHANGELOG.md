@@ -9,6 +9,17 @@
   can cut it off safely, and what "safely" means.
 - `Wait` says that a timed wait which gives up has still closed the child's
   standard input.
+- What the docs got wrong: `seam-rand` and `seam-uuid` called `Std`'s
+  randomness the operating system's (it is std's keyed hasher, not
+  cryptographic: v4 UUIDs from `Std` are not unguessable tokens);
+  `world_files`' example did not compile; testing said `Sim` implements
+  every operation (only those of the enabled features); the log example
+  emptied its file each time; the example store's type was wrong; and
+  `unsafe` is allowed in seam-ash too, for Vulkan. `Timeout` and
+  `TimesOut` say what a handler's timed impl promises, and the guide shows
+  a timed operation that breaks it (a request sent before its reply is
+  awaited) and how not to.
+- The guide to effects of your own gains natively async handlers.
 
 ## 0.8.0
 

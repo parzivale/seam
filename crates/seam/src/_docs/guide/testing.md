@@ -1,7 +1,8 @@
 # Testing
 
 `seam::test::Sim` is a simulated world that implements every operation
-seam defines. A test sets the world up, hands it to the core in place of a
+whose feature is enabled (without `std`, it is only a virtual clock and
+seeded random numbers). A test sets the world up, hands it to the core in place of a
 real handler, and checks what the core left behind. Its only real effect is
 allocation.
 
@@ -95,7 +96,9 @@ assert_eq!(sim.invocations()[0].program, "git");
 Used directly, a `Sim` never blocks. An operation that would wait on a real
 system (reading an empty socket, accepting with no pending connection,
 waiting for a Ctrl-C that was never raised) fails with
-`io::ErrorKind::WouldBlock`, and a timed one expires at once. For cores
+`io::ErrorKind::WouldBlock`. A `Timeout` that cannot finish at once expires
+at once, with the operation's give-up outcome (`TimedOut` for I/O, `Empty`
+for a receive, `Full` for a send), and the clock does not move. For cores
 whose tasks or threads wait on each other, run them on the simulated
 runtime or threads, where those operations suspend until another task makes
 them possible: see [the async guide](crate::_docs::guide::async_and_concurrency).

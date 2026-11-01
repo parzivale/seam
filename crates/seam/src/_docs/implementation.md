@@ -180,6 +180,10 @@ where
 // ... and Inspect, the async and the Send forms
 ```
 
+The `Send` forms hand back the part's own future, so a part reached
+through them must be `'static`; the plain async forms wrap it in their
+own future and let a part borrow.
+
 `Pick<A>` is implemented on a key, per root, and `root!` writes those
 impls. `root![Std<fx::Var>, Sim<fx::Now>::new()]` expands to about:
 
@@ -200,11 +204,11 @@ impls. `root![Std<fx::Var>, Sim<fx::Now>::new()]` expands to about:
 ```
 
 The struct is generic over its parts, so their types are inferred from the
-values (`FileStore<Get, Put>::new(Std, path)` is a `FileStore<Std>`) and
-the derives apply whenever the parts allow. A key listed twice is two
-`Pick` impls for one type, a plain "conflicting implementations" error; a
-missing one is `Pick`'s own diagnostic, "the root `Parts<..>` has no part
-for `fx::Open<WriteOnly>`".
+values (`FileStore<Get, Put>::new(Std, path)` is a `FileStore<Std, F, R>`,
+its file types inferred from `Std`'s) and the derives apply whenever the
+parts allow. A key listed twice is two `Pick` impls for one type, a
+plain "conflicting implementations" error; a missing one is `Pick`'s own
+diagnostic, "the root `Parts<..>` has no part for `fx::Open<WriteOnly>`".
 
 Why the keys are written out in brackets, rather than looked up from the
 part's type:
@@ -231,8 +235,8 @@ for readable modes, `Write`, `SetLen` and the syncs only for writable ones.
 Changing the environment while another thread reads it is undefined
 behaviour on most platforms, so `Std` only reads it.
 `seam_std::env::WritableEnv` changes it; it is made by an `unsafe fn new()`
-that carries `set_var`'s contract, and is `!Send`. It is the only `unsafe`
-in seam.
+that carries `set_var`'s contract, and is `!Send`. Apart from seam-ash's
+Vulkan calls, it is the only `unsafe` in seam.
 
 ## The simulation
 
@@ -320,5 +324,5 @@ a program copies it into each crate that should stay sans-effect.
   so new trait methods are too. Run it once the version is bumped: it caches
   each crate by name and version, so a local version equal to the published
   one compares the published crate with itself and reports nothing.
-- **`unsafe`:** forbidden in every crate but seam-std, which allows it on
-  `WritableEnv` alone.
+- **`unsafe`:** denied in every crate but two: seam-std allows it on
+  `WritableEnv` alone, and seam-ash on its Vulkan calls.

@@ -234,9 +234,10 @@ impl ExitStatus {
 /// Wait for a child to exit. Performed on the child. Closes its standard
 /// input first, so a child reading it sees the end.
 ///
-/// That happens even under a `Timeout` that expires: a timed wait that gives up has still closed standard input, so
-/// writing to the child afterwards fails with `BrokenPipe`. Write all of
-/// its input before waiting, timed or not.
+/// That happens even under a `Timeout` that expires: a timed wait that
+/// gives up has still closed standard input, so writing to the child
+/// afterwards fails with `BrokenPipe`. Write all of its input before
+/// waiting, timed or not.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Wait;
 

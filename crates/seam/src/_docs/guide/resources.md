@@ -103,20 +103,21 @@ bounded on `Open<'a, ReadOnly, F>` cannot write, and the compiler checks it:
 # #[cfg(all(feature = "test", feature = "fs"))] {
 use seam::io;
 use seam::prelude::*;
-use seam::ops::fs::{Open, WriteOnly};
+use seam::ops::fs::{Append, Open};
 use seam::ops::io::{Write, write_all};
 
 fn log<C, F>(c: &mut C, line: &str) -> io::Result<()>
 where
-    C: for<'a> Provide<Open<'a, WriteOnly, F>>,
+    C: for<'a> Provide<Open<'a, Append, F>>,
     F: for<'a> Perform<Write<'a>>,
 {
-    c.acquire(Open::create("/app.log"), |_c, file| write_all(file, line.as_bytes()))
+    c.acquire(Open::append("/app.log"), |_c, file| write_all(file, line.as_bytes()))
 }
 
 let mut sim = seam::test::Sim::new();
 log(&mut sim, "started\n").unwrap();
-assert_eq!(sim.file("/app.log").unwrap(), b"started\n");
+log(&mut sim, "stopped\n").unwrap();
+assert_eq!(sim.file("/app.log").unwrap(), b"started\nstopped\n");
 # }
 ```
 
@@ -149,8 +150,10 @@ assert_eq!(count_logs(&mut sim, "/logs").unwrap(), 1);
 # }
 ```
 
-A process killed outright runs no cleanup, so an atomic write can leave its
-temporary file (`.<name>.seam-<suffix>.tmp`) behind; `sweep_atomic` removes
+`write_file_atomic` replaces a whole file through a `CreateAtomic`: until
+it succeeds readers see the old contents, and if it fails the old file is
+left as it was. A process killed outright runs no cleanup, so an atomic
+write can leave its temporary file (`.<name>.seam-<suffix>.tmp`) behind; `sweep_atomic` removes
 the ones old enough to be abandoned.
 
 ## Standard I/O, sockets and children
@@ -180,7 +183,10 @@ OS threads joins it, since a thread cannot be stopped from outside.
   (a listener accepting a connection into the task that serves it), since a
   core cannot move a resource itself.
 
-See [the async guide](crate::_docs::guide::async_and_concurrency) for examples.
+[Tasks](crate::_docs::guide::async_and_concurrency#tasks) in the async
+guide has an accept loop with `SpawnWith`, and
+[`examples/echo_server.rs`](https://github.com/parzivale/seam/blob/main/crates/seam/examples/echo_server.rs)
+is a complete server.
 
 ## Why scopes are operations
 

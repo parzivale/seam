@@ -236,7 +236,11 @@ impl World for Recorded {
     fn to_world(&self) -> Vec<Node> {
         let mut block = Node::new("mounts");
         for m in &self.mounts {
-            block = block.with_child(Node::new("bind").with_arg(&m.source).with_arg(&m.target));
+            block = block.with_child(
+                Node::new("bind")
+                    .with_arg(m.source.to_string_lossy().into_owned())
+                    .with_arg(m.target.to_string_lossy().into_owned()),
+            );
         }
         vec![block]
     }

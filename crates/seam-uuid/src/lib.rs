@@ -19,6 +19,11 @@
 //! root (or uses `Std` for both). In tests, a seeded `Sim` with its wall
 //! clock set makes the IDs the same every run.
 //!
+//! `Std`'s randomness is std's SipHash `RandomState`, keyed from the
+//! operating system, not a cryptographic RNG. Its v4 UUIDs are fine as IDs
+//! that need only be unique, but must not be used as unguessable tokens
+//! (session IDs, reset links, API keys, ...).
+//!
 //! # In tests
 //! ```
 //! use seam_test::Sim;
@@ -50,6 +55,10 @@
 //! ```
 //!
 //! Through the `seam` crate, this crate is `seam::uuid` (feature `uuid`).
+//!
+//! # Features
+//!
+//! None.
 //!
 //! # Notes
 //! Cores should not call `Uuid::new_v4` or `Uuid::now_v7`; seam's

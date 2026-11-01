@@ -164,7 +164,11 @@ impl Sub for Instant {
 /// not being able to finish, as its [`TimesOut`] impl says. A receive that
 /// times out fails with `RecvError::Empty`, a send with `SendError::Full`
 /// (handing the value back), and an I/O operation with
-/// `io::ErrorKind::TimedOut`. An operation that expires had no effect.
+/// `io::ErrorKind::TimedOut`. An operation that expires had no effect
+/// (bar `Wait`'s, which closes the child's standard input first). Nothing
+/// here checks that: each handler's `Timeout<O>` impl guarantees it, and
+/// on an async handler that means the untimed future must be safe to drop
+/// mid-wait.
 ///
 /// `Timeout` wraps primitives only. A helper built from several (such as
 /// `read_exact`) has no timed form; a core that needs one times each
@@ -215,8 +219,11 @@ impl<O> Timeout<O> {
 /// [`Timeout`]. `timed_out` gives the outcome (for an acquisition, the
 /// error) that reports giving up.
 ///
-/// Handlers call it to build what an expired `Timeout` returns; cores
-/// do not need it.
+/// An operation that can wait implements it. Handlers call it to build
+/// what an expired `Timeout` returns; cores do not need it. A handler that
+/// implements `Perform<Timeout<O>>` (or an async form) promises that an `O`
+/// that expires had no effect: cutting it off mid-wait took, sent or
+/// changed nothing.
 pub trait TimesOut {
     /// What an expiry produces: the operation's outcome, or the
     /// acquisition's error.

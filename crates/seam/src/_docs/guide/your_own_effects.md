@@ -76,10 +76,19 @@ where
 
 ## 3. The real handler
 
-A handler is a type that implements the operations, and
-[`Capability`](crate::Capability) to opt in to seam's lifts (so it also
-works from async code, and anything it can `Inspect` it can also
-`Perform`). The real one calls the OS; with `rustix`:
+A handler is a type that implements the operations: `Perform<Op>` (or
+`Inspect<Op>` for a query) for each, returning the operation's
+`Operation::Outcome`. That is what each operation's docs show as its
+result: seam's `Var` gives an `Option<OsString>`, `Now` an `Instant`, and
+`BindMount` above an `io::Result<()>`.
+
+It also implements the marker trait [`Capability`](crate::Capability),
+which opts the type in to seam's lifts: with it, the handler also works
+from async code, and anything it can `Inspect` it can also `Perform`.
+Without it, it serves only the traits it implements itself. (Lowercase,
+"a capability" is anything a core is given to perform through, such as a
+handler or a root. `Capability` is the one trait a handler type
+writes to get the lifts.) The real one calls the OS; with `rustix`:
 
 ```rust,ignore
 pub struct Linux;
@@ -398,7 +407,11 @@ implements only the `Perform` forms.
 The handler still implements [`Capability`](crate::Capability), so its
 sync operations lift. It must not also implement a sync `Perform<Op>` for
 an operation it performs natively async: with `Capability`, that sync impl
-lifts to an `AsyncPerform<Op>` that conflicts with its own (`E0119`).
+lifts to an `AsyncPerform<Op>` that conflicts with its own (`E0119`). The
+same holds for queries: a sync `Inspect<Q>` beside a native
+`AsyncInspect<Q>` lifts to a second `AsyncInspect<Q>`. rustc's note may
+blame `Query` ("upstream crates may add a new impl of trait `Query`"),
+but the conflict is the sync-to-async lift.
 
 ```rust
 use std::collections::BTreeMap;
@@ -523,10 +536,15 @@ times out and `RecvError::Closed` when the channel is gone. An operation
 that owns a value gives it back there (a timed-out send returns the
 message it could not send).
 
-Each handler implements `Perform<Timeout<Op>>` itself, for each handle
-that can time it; a natively async one implements
-`AsyncPerform<Timeout<Op>>` and `SendPerform<Timeout<Op>>` too, each
-written out. That impl is a promise: **an operation that gives up had no
+Each handler implements the timed form itself, for each handle that can
+time it. A sync handler implements `Perform<Timeout<Op>>`; a natively
+async one implements `AsyncPerform<Timeout<Op>>` and
+`SendPerform<Timeout<Op>>` instead, each written out. Not both: the sync
+impl lifts to the async ones, and they would conflict (`E0119`, as
+[above](#natively-async-handlers)). A handler built on another capability
+(a store over seam's fs) times its waits through that capability's `Now`
+and `Sleep`, not real time, so under `Sim` its timeouts are deterministic:
+they fire when the simulated clock moves. That impl is a promise: **an operation that gives up had no
 effect**. On an async handler it is usually a race of the untimed future
 against the handler's timer, and the race drops the untimed future when
 the timer wins, so the promise holds only if dropping that future mid-wait
@@ -535,11 +553,15 @@ does nothing:
 - Receiving from a channel is safe to cut off. Until a value arrives,
   nothing was taken, so a receive that gives up leaves the channel as it
   was.
-- Sending a request and then awaiting the reply is not. The timer can win
-  after the server took the job, and the timeout reports giving up though
-  the job ran. Keep the pending reply on the handle instead, so the next
-  call collects it rather than sending again, or do not offer the timed
-  form.
+- Sending a request that has an effect and then awaiting the reply is
+  not. The timer can win after the server took the job, and the timeout
+  reports giving up though the job ran. Keep the pending reply on the
+  handle instead, so the next call collects it rather than sending again,
+  or do not offer the timed form.
+- A request that only reads (a get, a wait for a state) is safe to cut
+  off: the server may still answer, but nothing changed. The server should
+  drop its waiter when the reply channel closes, so abandoned waits do not
+  pile up.
 
 Time an operation only where you have checked that, and say why in a
 comment; where it cannot hold, either do not offer the timed form or

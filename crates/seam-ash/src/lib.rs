@@ -245,7 +245,7 @@
 //!
 //! | Feature | Default | Gives |
 //! |---|---|---|
-//! | `ash` | yes | [`Ash`]: real Vulkan, through ash (the loader is opened at run time; building needs no SDK). Without it: the operations, [`SimGpu`] and the import types, with no `unsafe` |
+//! | `ash` | yes | [`Ash`]: real Vulkan, through ash (the loader is opened at run time; building needs no SDK). Without it: the operations, [`SimGpu`] and the import types. `unsafe` is then allowed only on [`CreateSwapchain::new`] and `Window`'s `Send` and `Sync`, and, on Apple targets, on [`metal`]'s `IoSurface::from_raw` and `IoSurface`'s `Send` and `Sync` |
 //!
 #![cfg_attr(
     feature = "ash",

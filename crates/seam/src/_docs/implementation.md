@@ -204,9 +204,15 @@ impls. `root![Std<fx::Var>, Sim<fx::Now>::new()]` expands to about:
 ```
 
 The struct is generic over its parts, so their types are inferred from the
-values (`FileStore<Get, Put>::new(Std, path)` is a `FileStore<Std, F, R>`,
-its file types inferred from `Std`'s) and the derives apply whenever the
-parts allow. A key listed twice is two `Pick` impls for one type, a
+values and from what the program does with them, and the derives apply
+whenever the parts allow. `FileStore<Get, Put>::new(Std, path)` is a
+`FileStore<Std, F, R>`, its file types inferred from the operations the
+program performs on it: a `Put` fixes `F` to `Std`'s atomic file, a `Get`
+`R` to its view. A root that only `Get`s leaves `F` unknown, "type
+annotations needed" (E0282). A part's brackets hold its keys, so name the
+types through an alias, `type StdStore = FileStore<Std, AtomicFile,
+FileView>;` (both from `seam::stdlib::fs`), and write the part
+`StdStore<Get>::new(Std, path)`. A key listed twice is two `Pick` impls for one type, a
 plain "conflicting implementations" error; a missing one is `Pick`'s own
 diagnostic, "the root `Parts<..>` has no part for `fx::Open<WriteOnly>`".
 
@@ -235,8 +241,8 @@ for readable modes, `Write`, `SetLen` and the syncs only for writable ones.
 Changing the environment while another thread reads it is undefined
 behaviour on most platforms, so `Std` only reads it.
 `seam_std::env::WritableEnv` changes it; it is made by an `unsafe fn new()`
-that carries `set_var`'s contract, and is `!Send`. Apart from seam-ash's
-Vulkan calls, it is the only `unsafe` in seam.
+that carries `set_var`'s contract, and is `!Send`. Apart from seam-ash, it
+is the only `unsafe` in seam.
 
 ## The simulation
 
@@ -325,4 +331,6 @@ a program copies it into each crate that should stay sans-effect.
   each crate by name and version, so a local version equal to the published
   one compares the published crate with itself and reports nothing.
 - **`unsafe`:** denied in every crate but two: seam-std allows it on
-  `WritableEnv` alone, and seam-ash on its Vulkan calls.
+  `WritableEnv` alone, and seam-ash on its Vulkan calls (feature `ash`),
+  on `CreateSwapchain::new` and `Window`'s `Send` and `Sync`, and on Apple
+  targets on `IoSurface::from_raw` and `IoSurface`'s `Send` and `Sync`.

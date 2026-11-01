@@ -160,7 +160,7 @@ the ones old enough to be abandoned.
 
 The same pattern covers the rest:
 
-- **stdio.** `OpenStdin<H>`, `OpenStdout<H>` and `OpenStderr<H>` lend
+- **stdio.** `OpenStdin<H>`, `OpenStdout<H>` and `OpenStderr<H>` provide
   handles that `Read`, or `Write` and `Flush`. `print` and `eprint` open,
   write and close; read lines with a `BufReader` over the stdin handle.
 - **sockets.** `TcpConnect<S>`, `TcpBind<L>`, `Accept<S>` (on a listener)

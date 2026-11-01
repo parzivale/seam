@@ -14,7 +14,7 @@
 //! root.
 //!
 //! ```no_run
-//! # #[cfg(all(feature = "rt", feature = "time", feature = "net"))] {
+//! # #[cfg(all(feature = "rt-multi-thread", feature = "time", feature = "net"))] {
 //! use seam_core::io;
 //! use std::net::SocketAddr;
 //! use std::time::Duration;
@@ -24,10 +24,10 @@
 //! use seam_core::ops::time::Sleep;
 //!
 //! /// The core: sends a heartbeat, retrying with backoff. `Send` bounds,
-//! /// so it can run on a multithreaded runtime.
+//! /// so it can run on a multithreaded runtime, as `main` runs it.
 //! async fn heartbeat<C, S>(c: &mut C, host: &str) -> io::Result<()>
 //! where
-//!     C: for<'a> SendInspect<ResolveInto<'a>> + AsyncProvide<TcpConnect<S>> + SendPerform<Sleep> + Send,
+//!     C: for<'a> SendInspect<ResolveInto<'a>> + SendProvide<TcpConnect<S>> + SendPerform<Sleep> + Send,
 //!     S: for<'a> SendPerform<Write<'a>> + Send,
 //! {
 //!     let mut addr = [SocketAddr::from(([0, 0, 0, 0], 0))];
@@ -39,7 +39,7 @@
 //!         // The stream exists only inside this scope, and is shut down
 //!         // cleanly when the scope succeeds.
 //!         let sent = c
-//!             .acquire_async(TcpConnect::new(addr), async |_, s| write_all_send(s, b"alive\n").await)
+//!             .acquire_send(TcpConnect::new(addr), async |_, s| write_all_send(s, b"alive\n").await)
 //!             .await;
 //!         match sent {
 //!             Ok(()) => return Ok(()),
@@ -50,7 +50,7 @@
 //! }
 //!
 //! fn main() -> seam_core::io::Result<()> {
-//!     seam_tokio::block_on(async {
+//!     seam_tokio::block_on_multi_thread(async {
 //!         let mut tokio = seam_tokio::Tokio;
 //!         heartbeat::<_, seam_tokio::net::TcpStream>(&mut tokio, "localhost").await
 //!     })
@@ -59,8 +59,9 @@
 //! ```
 //!
 //! Every operation must run inside a Tokio runtime. With the `rt` feature,
-//! `seam_tokio::block_on` starts one and runs a future on it; create
-//! `Tokio` (or a root with it as a part) inside, as inside any
+//! `seam_tokio::block_on` starts a current-thread one and runs a future on
+//! it, and with `rt-multi-thread`, `block_on_multi_thread` a multithreaded
+//! one. Create `Tokio` (or a root with it as a part) inside, as inside any
 //! runtime you already have.
 //!
 //! # Choosing a crate
@@ -139,7 +140,8 @@
 //! # Handles
 //!
 //! As in `seam-std`, files and sockets are newtypes that expose no Tokio I/O
-//! traits, and a core only ever borrows one inside an `acquire_async` scope.
+//! traits, and a core only ever borrows one inside an `acquire_send` (or
+//! `acquire_async`) scope.
 //! When the scope succeeds, a file is flushed and synced, a stream is shut
 //! down, and `fs::AtomicFile` is renamed into place. When it fails, panics
 //! or is cancelled, they are dropped instead. `fs::AtomicFile` is safe to

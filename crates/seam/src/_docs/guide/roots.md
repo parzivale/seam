@@ -84,6 +84,13 @@ assert_eq!(root.inspect(Now), Instant::EPOCH);
 # fn main() {}
 ```
 
+`impl Capability for Frozen {}` opts the handler type in to seam's lifts:
+its `Inspect` is also a `Perform`, and its sync operations also work from
+async code (see [Lifts and `Capability`](#lifts-and-capability)). A root
+never implements it. The word "capability" means any value that performs
+operations; the `Capability` trait is only that opt-in, so a root is a
+capability without implementing `Capability`.
+
 Inside `root!`, `Name<..>` always lists effects, so a part whose type is
 generic is built with a constructor or a struct literal, and its
 parameters are inferred from the value: `FileStore<Get, Put>::new(Std,
@@ -111,12 +118,13 @@ A program's own effect names its key with [`Effect`](crate::Effect),
 usually itself:
 
 ```rust
-use seam::{Effect, Operation};
+use seam::{Effect, Operation, Query};
 
 pub struct Get(pub String);
 impl Operation for Get {
-    type Outcome = Option<String>;
+    type Outcome = seam::io::Result<Option<String>>;
 }
+impl Query for Get {}
 impl Effect for Get {
     type Key = Get;
 }
@@ -138,14 +146,28 @@ let _root = seam::root![Std<fx::Args, fx::View, fx::OpenStdout>];
 
 Listing one effect under two parts is a compile error ("conflicting
 implementations"). So is passing the root to a core bounded on an effect
-the root does not list, since no part is wired to answer it:
+the root does not list, since no part is wired to answer it. For an
+operation (here `Var`, on `root![Std<fx::View>]`), rustc names the missing
+key:
 
 ```text
-error[E0277]: the root `Parts<..>` has no part for `fx::Open<WriteOnly>`
+error[E0277]: the root `main::Parts<Std>` has no part for `seam::effects::Var`
+   = note: add a part that serves `seam::effects::Var` to the root
 ```
 
-That is a missing route, not a refusal: list the effect under the part
-that should serve it.
+For a scope, it names the acquisition the root cannot provide (here from
+`write_file`, on the same root):
+
+```text
+error[E0277]: `Root<main::Parts<Std>>` cannot provide `seam::ops::fs::Open<'a, WriteOnly, _>`
+    = note: add a `Provide<seam::ops::fs::Open<'a, WriteOnly, _>>` bound, or pass a value that implements it
+    = note: if `Root<main::Parts<Std>>` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form
+```
+
+Either way it is a missing route, not a refusal: list the key
+(`fx::Var`, `fx::Open<WriteOnly>`) under the part that should serve it.
+The note about a `Provide` bound is for a core's own generic code, not
+for a root.
 
 ## Reaching a part
 

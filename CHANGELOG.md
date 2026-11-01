@@ -42,6 +42,19 @@
   run them, core's front page states when the lift applies, and the
   handler crates say how to choose between them and what their features
   do.
+- More that was wrong: where seam-ash allows `unsafe` (also without its
+  `ash` feature, for swapchains and window handles); which handlers time
+  which operations (no child writes; no child reads or `CtrlC` on std;
+  smol, seam-futures and seam-notify too); helper names the README gave
+  without their `_async`/`_send`; that a feature left off gives the same
+  error as a missing part (it gives an unresolved path); that a natively
+  async handler implements the timed async forms on top of the sync one
+  (instead of it: both conflict); and seam-tokio's front-page example,
+  which said `Send` but was not. The roots guide and README quote the
+  compiler's real messages for a missing route. Handler authors learn
+  where an operation's outcome type is, that a read-only request is safe
+  to cut off, that a handler built on another capability times its waits
+  through it, and how to name a store whose types cannot be inferred.
 
 ## 0.8.0
 

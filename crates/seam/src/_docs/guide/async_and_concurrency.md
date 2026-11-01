@@ -155,7 +155,10 @@ Runtime::new(Sim::new()).block_on(|mut sim| async move {
         serve::<_, TcpListener, TcpStream, JoinHandle<io::Result<()>>>(&mut other, addr).await
     });
     sim.acquire_send(serving, async |sim, server| {
-        sim.perform_send(Sleep(Duration::from_millis(1))).await; // let it bind
+        // A spawned task first runs when this one waits. Until the server
+        // has bound, a connect fails at once with `ConnectionRefused`, so
+        // wait for it.
+        sim.perform_send(Sleep(Duration::from_millis(1))).await;
         let reply = sim
             .acquire_send(TcpConnect::<TcpStream>::new(addr), async |_, s| {
                 let mut reply = Vec::new();
@@ -174,6 +177,13 @@ Runtime::new(Sim::new()).block_on(|mut sim| async move {
 # }
 ```
 
+Nobody joins a detached task, so its result is dropped with it: an `Err`
+its body returns is not reported anywhere. Log it in the body if it
+matters. The result also decides how the stream closes: on `Ok` it is shut
+down cleanly, so the peer sees end of input, and on `Err` it is just
+closed. A body that treats an expected end, such as a read timing out, as
+a normal close should return `Ok`.
+
 [`examples/echo_server.rs`](https://github.com/parzivale/seam/blob/main/crates/seam/examples/echo_server.rs)
 is the complete server, on Tokio, with a task per connection, and tested
 on the simulated runtime across seeds.
@@ -181,7 +191,7 @@ on the simulated runtime across seeds.
 ## Testing concurrent async cores
 
 `seam::test::rt::Runtime` runs async code over a `Sim` on a deterministic,
-single-threaded executor. Cores get an `AsyncSim`, a clonable capability
+single-threaded executor. Cores get a `seam::test::rt::AsyncSim`, a clonable capability
 over the same world:
 
 ```rust
@@ -334,9 +344,12 @@ Runtime::new(Sim::new()).block_on(|mut sim| async move {
 ```
 
 A `Timeout` wraps one operation, so helpers built from several, like
-`read_exact` and `write_all`, have no timed form. To bound the whole, time
-each operation against a deadline of your own: read `Now` once, and give
-each operation the time left.
+`read_exact`, `write_all` and the line readers (`BufReader::read_line`,
+`read_line_async`, `read_line_send`), have no timed form. To bound the
+whole, time each operation against a deadline of your own: read `Now`
+once, and give each operation the time left. To read lines with a timeout
+on each read, perform `Timeout<Read>` on the stream yourself and split
+what arrives on `\n`.
 
 A timeout of zero is a non-blocking attempt: `try_send` and `try_recv` are
 built that way. On the simulated runtime and threads, timeouts run on the

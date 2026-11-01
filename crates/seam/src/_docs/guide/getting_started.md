@@ -22,7 +22,8 @@ seam = { package = "seam-rs", version = "0.8", features = ["test"] }
 ## A core
 
 A core is a generic function over a capability `C`, with a bound for each
-operation it needs:
+operation it needs. For a small program, put it in `src/main.rs` beside
+`main`; a core meant to be shared goes in the library, `src/lib.rs`:
 
 ```rust
 # #[cfg(all(feature = "test", feature = "env", feature = "io-std"))] {
@@ -176,8 +177,15 @@ with a message naming both:
 error[E0277]: `C` does not have the capability to perform `Sleep`
 ```
 
-The same message appears when a handler does not implement an operation,
-or when a feature that provides it is off.
+The same message appears when a handler does not implement an operation.
+A capability group whose feature is off fails earlier: the operation
+itself is missing, so its path does not resolve:
+
+```text
+error[E0433]: cannot find `time` in `ops`
+```
+
+Add the group (`time` here) to the `features` of the `seam` dependency.
 
 ## Keeping the core honest
 

@@ -121,8 +121,8 @@ so the atomicity is part of the signature rather than a law.
 ## What seam is not
 
 - **Not a runtime.** seam does not schedule anything in production; it
-  forwards to std or Tokio. Its runtime and thread scheduler are only for
-  tests.
+  forwards to whichever handler it is given (std, Tokio, smol, a futures
+  executor, ...). Its runtime and thread scheduler are only for tests.
 - **Not a sandbox.** Nothing in Rust's type system stops a core from
   calling `std::fs::read` directly. The repository's `templates/clippy.toml`
   bans the std and Tokio effect APIs, and copying it into a core's crate is

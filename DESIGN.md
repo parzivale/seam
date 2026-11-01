@@ -63,8 +63,11 @@ feature, so a core written against them runs on any handler. They are
   the environment too, so it can serve the environment's effects in a
   root. The workspace denies `unsafe_code`, and every crate forbids it
   but two, each allowing it only where it must: seam-std on those items,
-  and seam-ash (with its `ash` feature) for the Vulkan calls, every one of
-  which is `unsafe`.
+  and seam-ash on its Vulkan calls (with its `ash` feature), every one of
+  which is `unsafe`, and, with or without it, on `CreateSwapchain::new`
+  (the window must outlive the swapchain), `Window`'s `Send` and `Sync`,
+  and on Apple targets `IoSurface::from_raw` and `IoSurface`'s `Send` and
+  `Sync`.
 - `process`: `RunCommand`, and `SpawnChild`, an acquisition lending a
   running child to a scope: written to and read like a stream (stdin and
   stdout), with `ReadErr`, `CloseStdin`, `Wait`, `Kill` and `ChildId`.

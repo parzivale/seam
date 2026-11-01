@@ -88,7 +88,7 @@ where
 | [`seam-std`](https://github.com/parzivale/seam/tree/main/crates/seam-std) (`seam-rs-std`) | The std handler: a `Std` capability (used alone, or as a part of a `Root`) and newtype handles (`File`, `TcpStream`, ...) that expose no std I/O traits. |
 | [`seam-tokio`](https://github.com/parzivale/seam/tree/main/crates/seam-tokio) (`seam-rs-tokio`) | The Tokio handler: a `Tokio` capability implementing the async and `Send` capability traits, for time, files, the network, stdio, processes, signals, tasks and channels. |
 | [`seam-smol`](https://github.com/parzivale/seam/tree/main/crates/seam-smol) (`seam-rs-smol`) | The smol handler: a `Smol` capability implementing the async and `Send` traits, for time, files, the network, stdio, processes, Ctrl-C (Unix), tasks and channels. |
-| [`seam-futures`](https://github.com/parzivale/seam/tree/main/crates/seam-futures) (`seam-rs-futures`) | The futures-rs handler: `Futures` (channels and shared cells that need no runtime) and `Executor` (tasks on any futures-rs executor), futures-io adapters both ways, `Stream`s of messages, lines and directory entries, and helpers that need concurrency within a task (`within`, `copy_bidirectional`, `pipe_through`). |
+| [`seam-futures`](https://github.com/parzivale/seam/tree/main/crates/seam-futures) (`seam-rs-futures`) | The futures-rs handler: `Futures` (channels and shared cells that need no runtime) and `Executor` (tasks on any futures-rs executor), futures-io adapters both ways, `Stream`s of messages, lines and directory entries, and helpers that need concurrency within a task (`within`, `copy_bidirectional_async`/`_send`, `pipe_through_async`/`_send`). |
 | [`seam-jiff`](https://github.com/parzivale/seam/tree/main/crates/seam-jiff) (`seam-rs-jiff`) | Time zones as effects, over jiff: `TimeZoneFor` and `SystemTimeZone` queries, answered by `TzDb` (the tz database, read through the filesystem of any capability, so a `Sim` decides what the zones are) or `Bundled` (compiled in), and `now_in`, `now_local` and friends over `WallClock`. |
 | [`seam-rand`](https://github.com/parzivale/seam/tree/main/crates/seam-rand) (`seam-rs-rand`) | rand on seam's randomness: any `FillRandom` capability as a rand RNG, or a rand generator seeded from it. `no_std`. |
 | [`seam-uuid`](https://github.com/parzivale/seam/tree/main/crates/seam-uuid) (`seam-rs-uuid`) | v4 UUIDs from `FillRandom`, time-ordered v7 UUIDs from `WallClock` and `FillRandom`. |
@@ -197,9 +197,15 @@ tuple struct (`Pool<fx::Query>(4)`), a struct literal
 is.
 
 A core asking for an effect the root does not list fails to compile, as
-nothing is wired to answer it: "the root `Parts<..>` has no part for
-`fx::Open<WriteOnly>`". Listing the effect adds the route. `Open` is keyed by
-its mode, so reading and writing a file can be routed to different parts.
+nothing is wired to answer it. For an operation, rustc says "the root
+`main::Parts<Std>` has no part for `seam::effects::Var`"; for a scope
+(`write_file` on `root![Std<fx::View>]`), "`Root<main::Parts<Std>>` cannot
+provide `seam::ops::fs::Open<'a, WriteOnly, _>`", with the note "if
+`Root<main::Parts<Std>>` is a root, list the acquisition's key under the
+part that should serve it (for `Open` in mode `M`: `effects::Open<M>`)".
+Either is a missing route, not a refusal: listing the key (`fx::Var`,
+`fx::Open<WriteOnly>`) adds it. `Open` is keyed by its mode, so reading
+and writing a file can be routed to different parts.
 
 Each handler covers only what it is for: Tokio and smol have no
 environment or randomness, so a Tokio or smol program takes those from
@@ -497,10 +503,12 @@ match rx.perform(Timeout::new(Duration::from_secs(1), RecvMsg::new())) {
 A receive that times out reports `Empty`, a send `Full` with the value
 handed back, I/O `io::ErrorKind::TimedOut`, and a join `JoinError::TimedOut`
 with the task still running. An expired operation had no effect.
-`Timeout` wraps primitives: channel sends and receives, reads and writes
-on sockets and children, accept (also with `SpawnWith`), connect,
-`RecvFrom`, waits, joins and `CtrlC`, on `seam-std`, `seam-tokio` and the
-simulation. A helper built from several primitives has no timed form; a
+`Timeout` wraps primitives. `seam-std` times channel sends and receives,
+reads and writes on sockets, `RecvFrom`, connect, accept (also with
+`SpawnWith`), joins and a child's `Wait`. `seam-tokio`, `seam-smol` and the
+simulation also time reads from a child and `CtrlC`; `seam-futures` times
+its channels' sends and receives, and `seam-notify` times `NextEvent`.
+Nothing times a write to a child. A helper built from several primitives has no timed form; a
 core that needs one times each primitive against a deadline it keeps. On the
 simulated runtime and threads, timeouts run on the virtual clock, so a test
 can check exactly when one fired.

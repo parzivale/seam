@@ -50,8 +50,17 @@
 //!   spin briefly before sleeping or handing off; [`AshOptions`] sets for
 //!   how long, and the waiter thread's stack size.
 //! - [`SimGpu`]: a simulated GPU that keeps buffers and images in memory,
-//!   moves real bytes, checks every operation as `Ash` does, and runs a
-//!   program by a CPU function a test gives it, by the program's label.
+//!   moves real bytes, and runs a program by a CPU function a test gives
+//!   it for the program's label ([`SimGpu::emulate`]). It never executes
+//!   SPIR-V; it checks it, and every operation, with the same code `Ash`
+//!   does ([What is checked](#what-is-checked)), so a mistake fails the
+//!   same way in a test as on a device.
+//!
+//! A compute program in WGSL, run in the simulation. `groups` counts
+//! workgroups, not invocations: 64 numbers or fewer are one group of the
+//! shader's 64, so a dispatch rounds up, and the shader (and its
+//! emulator) skips the invocations past the data. The entry point is the
+//! shader function's name: `main` here, by WGSL's convention.
 //!
 //! ```
 //! use seam_core::prelude::*;
@@ -64,30 +73,98 @@
 //!         + for<'a> Perform<Upload<'a>> + for<'a> Perform<Dispatch<'a>>
 //!         + for<'a> Perform<Download<'a>>,
 //! {
-//!     let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+//!     let bytes = u32_bytes(numbers);
 //!     let program = CreateProgram::compute("double", shader, "main", &[BindingKind::StorageBuffer]);
 //!     gpu.acquire(program, |gpu, program| {
 //!         let size = bytes.len() as u64;
 //!         gpu.acquire(CreateBuffer::new(size, BufferUsage::STORAGE), |gpu, buf| {
 //!             gpu.perform(Upload::new(*buf, &bytes))?;
-//!             gpu.perform(Dispatch::new(*program, &[Bind::Storage(*buf)], [numbers.len() as u32, 1, 1]))?;
+//!             let groups = (numbers.len() as u32).div_ceil(64);
+//!             gpu.perform(Dispatch::new(*program, &[Bind::Storage(*buf)], [groups, 1, 1]))?;
 //!             let mut out = vec![0; bytes.len()];
 //!             gpu.perform(Download::new(*buf, &mut out))?;
-//!             Ok(out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+//!             Ok(bytes_u32(&out))
 //!         })
 //!     })
 //! }
 //!
-//! // In a test: the program's work, done on the CPU.
+//! const DOUBLE: &str = "
+//!     @group(0) @binding(0) var<storage, read_write> numbers: array<u32>;
+//!
+//!     @compute @workgroup_size(64)
+//!     fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+//!         if id.x < arrayLength(&numbers) {
+//!             numbers[id.x] *= 2u;
+//!         }
+//!     }
+//! ";
+//!
+//! // WGSL to SPIR-V with naga (`naga = { version = "30", features =
+//! // ["wgsl-in", "spv-out"] }`), at run time or in a build script.
+//! let module = naga::front::wgsl::parse_str(DOUBLE).unwrap();
+//! let info = naga::valid::Validator::new(
+//!     naga::valid::ValidationFlags::all(),
+//!     naga::valid::Capabilities::all(),
+//! )
+//! .validate(&module)
+//! .unwrap();
+//! let spirv = naga::back::spv::write_vec(&module, &info, &Default::default(), None).unwrap();
+//!
+//! // In a test: the program's work, done on the CPU, invocation by
+//! // invocation, as the shader does it.
 //! let mut gpu = SimGpu::new();
 //! gpu.emulate("double", |run| {
-//!     for chunk in run.buffer(0).chunks_mut(4) {
-//!         let n = u32::from_le_bytes(chunk.try_into().unwrap());
-//!         chunk.copy_from_slice(&(n * 2).to_le_bytes());
+//!     let mut numbers = bytes_u32(run.buffer(0));
+//!     for x in 0..(run.groups()[0] * 64) as usize {
+//!         if let Some(n) = numbers.get_mut(x) {
+//!             *n *= 2;
+//!         }
 //!     }
+//!     run.buffer(0).copy_from_slice(&u32_bytes(&numbers));
 //! });
-//! assert_eq!(double(&mut gpu, &[], &[1, 2, 21]).unwrap(), [2, 4, 42]);
+//! assert_eq!(double(&mut gpu, &spirv, &[1, 2, 21]).unwrap(), [2, 4, 42]);
 //! ```
+//!
+//! # What is checked
+//!
+//! Both handlers check every operation, with the same code, before
+//! anything reaches Vulkan: resources exist and are alive, ranges are in
+//! bounds, usages fit, bindings are of the kinds the program declares,
+//! and draws fit their pipeline. For programs and dispatches, too:
+//!
+//! - The shader code is SPIR-V as far as its header and a walk of its
+//!   instructions tell: not empty, the magic number `0x07230203` in host
+//!   byte order (a module in the other byte order is refused, not
+//!   swapped: read a `.spv` file's bytes with [`bytes_u32`]), version 1.0
+//!   to 1.6, a reserved schema word of 0, and instructions whose word
+//!   counts end exactly at the code's end, so a truncated module fails.
+//! - It has an `OpEntryPoint` of the name given, and of the stage's
+//!   execution model: `GLCompute` for a compute program, `Vertex` and
+//!   `Fragment` for a draw's two shaders.
+//! - A [`Dispatch`]'s `groups` are within the device's
+//!   [`Limits::workgroups`] (`maxComputeWorkGroupCount`; [`SimGpu`]'s
+//!   limits are [`Limits::MINIMUM`]). A [`DispatchIndirect`]'s counts are
+//!   read by the GPU, so `Ash` cannot check them, and keeping them within
+//!   the limit is the caller's job; [`SimGpu`], reading them as it runs,
+//!   does refuse counts past it.
+//!
+//! What fails these is [`GpuError::Invalid`]. Neither handler checks the
+//! rest of what Vulkan requires of a shader, which is the caller's to
+//! make sure of, since breaking it is undefined behaviour, not an error
+//! (with validation on, [`AshOptions`]`::validation`, the validation
+//! layer reports most of it):
+//!
+//! - that the module is otherwise valid SPIR-V for Vulkan (what
+//!   `spirv-val --target-env vulkan1.3` accepts, as naga's and rust-gpu's
+//!   output is) and needs only capabilities the device has;
+//! - that its resources match the program: each it uses is in set 0, at a
+//!   binding [`CreateProgram::bindings`] declares with a matching kind and
+//!   array length, and its push constants fit
+//!   [`CreateProgram::push_constants`]; and that the specialization
+//!   constants set are 32-bit (or `bool`) ones;
+//! - that its workgroup size is within [`Limits::workgroup_size`] and
+//!   [`Limits::workgroup_invocations`].
+//!
 //! # Drawing
 //!
 //! A draw program's [`DrawPipeline`] says what it draws and how: up to
@@ -153,7 +230,13 @@
 //!     })
 //! }
 //! # let mut gpu = SimGpu::new();
-//! # let spirv = [0x0723_0203];
+//! # let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+//! #     @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+//! # let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+//! # let info = naga::valid::Validator::new(Default::default(), Default::default())
+//! #     .validate(&module)
+//! #     .unwrap();
+//! # let spirv = naga::back::spv::write_vec(&module, &info, &Default::default(), None).unwrap();
 //! # let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Bgra8Unorm);
 //! # let program = CreateProgram::draw("clear", ProgramKind::Draw(pipeline), &[]);
 //! # gpu.clone().acquire(program, |_, p| show(&mut gpu, *p, 3)).unwrap();
@@ -169,10 +252,37 @@
 //! [`BindingKind::SampledImage`], and a texture and a sampler apart (WGSL,
 //! HLSL) are [`BindingKind::Texture`] and [`BindingKind::Sampler`].
 //!
+//! A program's entry point (the `entry` of [`ProgramKind::Compute`],
+//! [`DrawPipeline`]'s `vertex_entry` and `fragment_entry`) is the shader
+//! function's name: `main` in WGSL and GLSL by convention (naga keeps a
+//! WGSL function's own name, so `@vertex fn vs` is `vs`), and with
+//! rust-gpu the Rust function's name. A module may hold several; the one
+//! named must be there, of the stage's kind
+//! ([What is checked](#what-is-checked)). The WGSL recipe, with naga, is
+//! in the first example above.
+//!
 //! Shaders in Rust build for the CPU as well as for SPIR-V, so a
 //! [`SimGpu`] emulator can call the shader itself: the test runs the code
 //! the GPU runs. This repository's `crates/seam-ash/shaders` does so,
-//! and its tests run both halves:
+//! and its tests run both halves. That crate (`seam-ash-shaders`) is not
+//! published (`publish = false`): what follows is how this repository
+//! builds its shaders, a recipe to copy into a project of your own. It
+//! needs:
+//!
+//! - a shader crate depending on `spirv-std` 0.11, written as below,
+//!   which builds on stable Rust for the CPU;
+//! - a separate builder crate, in a workspace of its own (rust-gpu's
+//!   backend links against one exact nightly, so it cannot share the
+//!   stable workspace): `crates/seam-ash/shaders/build` depends on
+//!   `spirv-builder` 0.11, pins `nightly-2026-08-15` (with the `rust-src`,
+//!   `rustc-dev` and `llvm-tools` components) in its
+//!   `rust-toolchain.toml`, and runs
+//!   `SpirvBuilder::new(shader_crate, "spirv-unknown-vulkan1.2")`, giving
+//!   the inner build the same toolchain (`toolchain_overwrite`);
+//! - the module it writes committed (`shaders.spv`), so that everything
+//!   else builds on stable without rust-gpu:
+//!   `cargo run --release --manifest-path crates/seam-ash/shaders/build/Cargo.toml`
+//!   remakes it.
 //!
 //! ```ignore
 //! // The shader crate, built by rust-gpu to SPIR-V, and for the CPU.
@@ -239,7 +349,9 @@
 //! # Ok::<(), seam_ash::GpuError>(())
 //! ```
 //!
-//! Through the `seam` crate, this crate is `seam::ash` (feature `ash`).
+//! Through the `seam` crate, this crate is `seam::ash`: `seam`'s feature
+//! `ash` gives all of it, [`SimGpu`] included (which needs no `test`
+//! feature).
 //!
 //! # Features
 //!
@@ -1332,7 +1444,10 @@ pub struct Dispatch<'a> {
     pub bindings: &'a [Bind],
     /// Its push constants.
     pub push: &'a [u8],
-    /// How many workgroups, in x, y and z.
+    /// How many workgroups, in x, y and z: workgroups, not invocations,
+    /// so a shader of 64 invocations a group over `n` items takes
+    /// `n.div_ceil(64)`, and skips the invocations past the data. At most
+    /// [`Limits::workgroups`] each way.
     pub groups: [u32; 3],
 }
 
@@ -1429,6 +1544,11 @@ pub struct BufferAddress(pub Buffer);
 /// Run a compute program over as many workgroups as a buffer says: three
 /// `u32`s at `offset` (a multiple of 4) of a buffer made with
 /// [`BufferUsage::INDIRECT`], written there by an upload or a program.
+///
+/// Each count must be within [`Limits::workgroups`]: the GPU reads them,
+/// so `Ash` cannot check them, and past the limit is undefined
+/// behaviour. [`SimGpu`] reads them as it runs, and refuses counts past
+/// its limits.
 #[derive(Debug, Clone, Copy)]
 pub struct DispatchIndirect<'a> {
     /// The program.
@@ -1886,16 +2006,21 @@ pub struct GpuInfo {
     pub limits: Limits,
 }
 
-/// How far a device goes: sizes it handles. What goes further fails, in
-/// Vulkan (the validation layer says so) rather than in this crate's
-/// checks.
+/// How far a device goes: sizes it handles. A [`Dispatch`]'s workgroups
+/// are checked against [`workgroups`](Self::workgroups) (by [`SimGpu`]
+/// too, against its own). The rest is not checked by this crate: going
+/// further is undefined behaviour in Vulkan, which the validation layer
+/// reports, so it is the caller's to avoid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// The largest workgroup, each way.
     pub workgroup_size: [u32; 3],
     /// The most invocations in a workgroup.
     pub workgroup_invocations: u32,
-    /// The most workgroups in a dispatch, each way.
+    /// The most workgroups in a dispatch, each way
+    /// (`maxComputeWorkGroupCount`). A [`Dispatch`] past it fails with
+    /// [`GpuError::Invalid`]; a [`DispatchIndirect`]'s counts are the
+    /// caller's to keep within it.
     pub workgroups: [u32; 3],
     /// Workgroup memory (WGSL's `var<workgroup>`), in bytes.
     pub workgroup_memory: u32,
@@ -1970,7 +2095,9 @@ pub enum GpuError {
     /// can be done with it.
     DeviceLost,
     /// The operation was wrong: an unknown or destroyed resource, a range
-    /// outside it, a missing usage, a binding that does not match.
+    /// outside it, a missing usage, a binding that does not match, shader
+    /// code that is not SPIR-V or lacks its entry point, too many
+    /// workgroups.
     Invalid(String),
     /// The device cannot do it.
     Unsupported(String),

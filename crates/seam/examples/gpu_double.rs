@@ -4,7 +4,13 @@
 //!
 //! The shader is `double` in `crates/seam-ash/shaders`, compiled to
 //! `shaders.spv` by that crate's `build` directory. The program runs it on
-//! Vulkan where there is a device, and in the simulation otherwise.
+//! Vulkan where there is a device, and in the simulation otherwise. Both
+//! get the same SPIR-V: `SimGpu` never runs it (its emulator, chosen by
+//! the program's label, does the work), but checks it as `Ash` does, so
+//! it must be a real module with the `double` entry point.
+//!
+//! The code needs `seam`'s feature `ash` alone (`seam::ash` includes
+//! `SimGpu`); the example's required features add `std` and `test`.
 //!
 //! ```text
 //! cargo run -p seam-rs --example gpu_double --features std,test,ash
@@ -74,7 +80,7 @@ fn main() -> Result<(), GpuError> {
         }
         Err(e) => {
             println!("no Vulkan device ({e}); in the simulation");
-            double(&mut simulated(), &[], &numbers)?
+            double(&mut simulated(), &spirv(), &numbers)?
         }
     };
     println!("{numbers:?}\n-> {doubled:?}");
@@ -89,7 +95,7 @@ mod tests {
     #[test]
     fn the_shader_doubles_in_the_simulation() {
         let numbers: Vec<u32> = (0..200).collect();
-        let doubled = double(&mut simulated(), &[], &numbers).unwrap();
+        let doubled = double(&mut simulated(), &spirv(), &numbers).unwrap();
         assert_eq!(doubled, numbers.iter().map(|n| n * 2).collect::<Vec<_>>());
     }
 }

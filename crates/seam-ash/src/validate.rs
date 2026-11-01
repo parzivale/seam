@@ -3,6 +3,8 @@
 //! never reaches the driver.
 
 use std::format;
+use std::string::String;
+use std::vec::Vec;
 
 use crate::{
     Bind, BindingKind, BufferUsage, CopyBuffer, CreateBuffer, CreateImage, CreateProgram,
@@ -13,6 +15,8 @@ use crate::{
 /// Looks resources up by ID.
 pub(crate) trait Lookup {
     fn info(&self, id: u64) -> Option<&ResInfo>;
+    /// The device's limits, for the checks that need them.
+    fn limits(&self) -> &crate::Limits;
 }
 
 fn gone(what: &str, id: u64) -> GpuError {
@@ -302,8 +306,189 @@ pub(crate) fn slots(op: &CreateProgram<'_>) -> (Vec<BindingKind>, Vec<(u32, u32)
     (kinds, slots)
 }
 
+/// The SPIR-V magic number, the first word of every module.
+const MAGIC: u32 = 0x0723_0203;
+/// `OpEntryPoint`'s opcode.
+const OP_ENTRY_POINT: u32 = 15;
+
+/// The SPIR-V execution models a program's stages are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+impl Stage {
+    /// Its `ExecutionModel` operand.
+    const fn model(self) -> u32 {
+        match self {
+            Self::Vertex => 0,
+            Self::Fragment => 4,
+            Self::Compute => 5,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Vertex => "Vertex",
+            Self::Fragment => "Fragment",
+            Self::Compute => "GLCompute",
+        }
+    }
+}
+
+/// The instructions of `spirv`, after its header, checked to be whole: an
+/// error names what is wrong. Each item is an instruction's words, its
+/// opcode first.
+fn instructions<'a>(
+    spirv: &'a [u32],
+    label: &str,
+) -> Result<impl Iterator<Item = &'a [u32]>, GpuError> {
+    if spirv.is_empty() {
+        return Err(invalid(format!("program `{label}` has no SPIR-V")));
+    }
+    if spirv[0] == MAGIC.swap_bytes() {
+        return Err(invalid(format!(
+            "program `{label}`: the SPIR-V is in the other byte order; read its bytes as \
+             little-endian words (`u32::from_le_bytes`) on a little-endian host"
+        )));
+    }
+    if spirv[0] != MAGIC {
+        return Err(invalid(format!(
+            "program `{label}`: the code is not SPIR-V (it starts {:#010x}, not the magic \
+             number {MAGIC:#010x})",
+            spirv[0]
+        )));
+    }
+    let Some(&[_, version, _generator, bound, schema]) = spirv.get(..5) else {
+        return Err(invalid(format!(
+            "program `{label}`: the SPIR-V ends inside its header"
+        )));
+    };
+    let (major, minor) = ((version >> 16) & 0xff, (version >> 8) & 0xff);
+    if version & 0xff00_00ff != 0 || major != 1 || minor > 6 {
+        return Err(invalid(format!(
+            "program `{label}`: SPIR-V version word {version:#010x} is not 1.0 to 1.6, \
+             which Vulkan 1.3 takes"
+        )));
+    }
+    if bound == 0 || schema != 0 {
+        return Err(invalid(format!(
+            "program `{label}`: the SPIR-V header is malformed (bound {bound}, schema {schema})"
+        )));
+    }
+    // Every instruction's word count, walked to the end: it must land on
+    // the end exactly.
+    let body = &spirv[5..];
+    let mut at = 0;
+    while at < body.len() {
+        let count = (body[at] >> 16) as usize;
+        if count == 0 || count > body.len() - at {
+            return Err(invalid(format!(
+                "program `{label}`: the SPIR-V is truncated or malformed (an instruction at \
+                 word {} claims {count} words, and {} remain)",
+                at + 5,
+                body.len() - at
+            )));
+        }
+        at += count;
+    }
+    let mut rest = body;
+    Ok(core::iter::from_fn(move || {
+        let count = (*rest.first()? >> 16) as usize;
+        let (inst, after) = rest.split_at(count);
+        rest = after;
+        Some(inst)
+    }))
+}
+
+/// Whether `module` is SPIR-V as far as seam checks it: not empty, the
+/// magic number in host byte order, a version Vulkan 1.3 takes (1.0 to
+/// 1.6), a sane header, and an instruction stream whose word counts tile
+/// it exactly. Not a SPIR-V validator: a module that passes can still be
+/// invalid in ways only one (`spirv-val`) finds.
+pub(crate) fn module(spirv: &[u32], label: &str) -> Result<(), GpuError> {
+    instructions(spirv, label).map(|_| ())
+}
+
+/// A literal string's bytes (SPIR-V packs four to a word, the first in the
+/// low byte), up to its terminating nul; `None` if it has none.
+fn literal(words: &[u32]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for w in words {
+        for b in w.to_le_bytes() {
+            if b == 0 {
+                return Some(out);
+            }
+            out.push(b);
+        }
+    }
+    None
+}
+
+/// That `spirv` is a module (see [`module`]) with an `OpEntryPoint` named
+/// `entry` for `stage`.
+pub(crate) fn entry(spirv: &[u32], entry: &str, stage: Stage, label: &str) -> Result<(), GpuError> {
+    let mut others = Vec::new();
+    for inst in instructions(spirv, label)? {
+        if inst[0] & 0xffff != OP_ENTRY_POINT {
+            continue;
+        }
+        // `OpEntryPoint ExecutionModel %id "name" %interface...`
+        let (Some(&model), Some(name)) = (inst.get(1), inst.get(3..).and_then(literal)) else {
+            return Err(invalid(format!(
+                "program `{label}`: the SPIR-V has a malformed OpEntryPoint"
+            )));
+        };
+        if name == entry.as_bytes() && model == stage.model() {
+            return Ok(());
+        }
+        others.push((model, String::from_utf8_lossy(&name).into_owned()));
+    }
+    let found = if others.is_empty() {
+        "none".into()
+    } else {
+        others
+            .iter()
+            .map(|(m, n)| {
+                let model = [Stage::Vertex, Stage::Fragment, Stage::Compute]
+                    .into_iter()
+                    .find(|s| s.model() == *m)
+                    .map_or_else(|| format!("model {m}"), |s| s.name().into());
+                format!("`{n}` ({model})")
+            })
+            .collect::<Vec<String>>()
+            .join(", ")
+    };
+    Err(invalid(format!(
+        "program `{label}`: the SPIR-V has no {} entry point `{entry}` (it has: {found})",
+        stage.name()
+    )))
+}
+
+/// That a dispatch of `groups` workgroups is within what the device
+/// dispatches (`maxComputeWorkGroupCount`).
+pub(crate) fn groups(l: &impl Lookup, what: &str, groups: [u32; 3]) -> Result<(), GpuError> {
+    let max = l.limits().workgroups;
+    if groups.iter().zip(max).any(|(&g, m)| g > m) {
+        return Err(invalid(format!(
+            "{what}: {groups:?} workgroups is more than the device dispatches ({max:?}); \
+             `groups` counts workgroups, not invocations"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn create_program(op: &CreateProgram<'_>) -> Result<(), GpuError> {
     let label = op.label;
+    match op.kind {
+        ProgramKind::Compute { spirv, entry: e } => entry(spirv, e, Stage::Compute, label)?,
+        ProgramKind::Draw(p) => {
+            entry(p.vertex, p.vertex_entry, Stage::Vertex, label)?;
+            entry(p.fragment, p.fragment_entry, Stage::Fragment, label)?;
+        }
+    }
     if !op.push_constants.is_multiple_of(4) || op.push_constants > 128 {
         return Err(invalid(format!(
             "program `{label}`: push constants must be a multiple of 4 bytes, at most 128"
@@ -713,6 +898,7 @@ pub(crate) fn dispatch(l: &impl Lookup, op: &Dispatch<'_>) -> Result<(), GpuErro
             p.label
         )));
     }
+    groups(l, "dispatch", op.groups)?;
     bindings(l, &p, op.bindings, op.push)
 }
 

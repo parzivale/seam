@@ -841,3 +841,118 @@ fn async_program_creation_and_abandoning_it() {
     assert_eq!(double(&mut gpu, &shader, &[21]).unwrap(), [42]);
     clean(&gpu);
 }
+
+const NOTHING: &str = "
+@compute @workgroup_size(64) fn main() {}
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+";
+
+/// Why each of a series of programs whose code is not SPIR-V, or lacks
+/// the entry point it names, is refused: before Vulkan sees it, since
+/// handing Vulkan such a module is undefined behaviour.
+fn bad_modules<G>(gpu: &mut G) -> Vec<String>
+where
+    G: for<'a> Provide<CreateProgram<'a>>,
+{
+    let good = wgsl(NOTHING);
+    let mut swapped = good.clone();
+    swapped[0] = swapped[0].swap_bytes();
+    let mut version_2 = good.clone();
+    version_2[1] = 0x0002_0000;
+    let garbage = [0xdead_beef_u32; 8];
+    let computes: [(&[u32], &str); 7] = [
+        (&[], "main"),
+        (&garbage, "main"),
+        (&swapped, "main"),
+        (&version_2, "main"),
+        // The header, cut short.
+        (&good[..3], "main"),
+        // The first instruction (an `OpCapability`, two words), cut short.
+        (&good[..6], "main"),
+        (&good, "nope"),
+    ];
+    let mut programs: Vec<CreateProgram<'_>> = computes
+        .iter()
+        .map(|&(code, entry)| CreateProgram::compute("bad", code, entry, &[]))
+        .collect();
+    // An entry point of the wrong execution model.
+    programs.push(CreateProgram::compute("bad", &good, "vs", &[]));
+    let draw = DrawPipeline::new(&good, "fs", &good, "fs", Format::Rgba8Unorm);
+    programs.push(CreateProgram::draw("bad", ProgramKind::Draw(draw), &[]));
+    programs
+        .into_iter()
+        .map(|op| match gpu.acquire(op, |_, _| Ok::<_, GpuError>(())) {
+            Err(GpuError::Invalid(why)) => why,
+            other => panic!("not refused as invalid: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn modules_that_are_not_spirv_or_lack_their_entry_are_refused() {
+    let sim = bad_modules(&mut SimGpu::new());
+    let want = [
+        "has no SPIR-V",
+        "is not SPIR-V (it starts 0xdeadbeef",
+        "in the other byte order",
+        "is not 1.0 to 1.6",
+        "ends inside its header",
+        "truncated or malformed (an instruction at word 5 claims 2 words, and 1 remain)",
+        "no GLCompute entry point `nope`",
+        "no GLCompute entry point `vs` (it has: `main` (GLCompute), `vs` (Vertex), `fs` (Fragment))",
+        "no Vertex entry point `fs`",
+    ];
+    assert_eq!(sim.len(), want.len(), "{sim:#?}");
+    for (got, want) in sim.iter().zip(want) {
+        assert!(got.contains(want), "{got:?} does not say {want:?}");
+    }
+    let Some(mut gpu) = gpu() else { return };
+    assert_eq!(bad_modules(&mut gpu), sim);
+    clean(&gpu);
+}
+
+/// Why a dispatch of one more workgroup than the device takes, on each
+/// axis, is refused.
+fn too_many_groups<G>(gpu: &mut G) -> Vec<String>
+where
+    G: for<'a> Provide<CreateProgram<'a>> + for<'a> Perform<Dispatch<'a>> + Inspect<DeviceInfo>,
+{
+    let max = gpu.inspect(DeviceInfo).limits.workgroups;
+    let code = wgsl(NOTHING);
+    let program = CreateProgram::compute("nothing", &code, "main", &[]);
+    gpu.acquire(program, |gpu, p| {
+        let mut errors = Vec::new();
+        for axis in 0..3 {
+            let Some(over) = max[axis].checked_add(1) else {
+                continue;
+            };
+            let mut groups = [1; 3];
+            groups[axis] = over;
+            match gpu.perform(Dispatch::new(*p, &[], groups)) {
+                Err(GpuError::Invalid(why)) => errors.push(why),
+                other => panic!("{groups:?} not refused: {other:?}"),
+            }
+        }
+        Ok::<_, GpuError>(errors)
+    })
+    .unwrap()
+}
+
+#[test]
+fn dispatches_past_the_workgroup_limit_are_refused() {
+    let sim = too_many_groups(&mut SimGpu::new());
+    assert_eq!(sim.len(), 3);
+    assert!(
+        sim[0].contains("[65536, 1, 1] workgroups is more than the device dispatches"),
+        "{sim:?}"
+    );
+    let Some(mut gpu) = gpu() else { return };
+    let real = too_many_groups(&mut gpu);
+    assert!(
+        real.iter()
+            .all(|why| why.contains("more than the device dispatches")),
+        "{real:?}"
+    );
+    clean(&gpu);
+}

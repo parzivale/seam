@@ -5,7 +5,11 @@
 //!
 //! - Every operation is checked first (`validate`), so no call gets a
 //!   destroyed handle, an out-of-range region, or a binding its layout
-//!   does not declare.
+//!   does not declare, a shader module that is not SPIR-V or lacks its
+//!   entry point, or more workgroups than the device dispatches. (That the
+//!   SPIR-V is otherwise valid, and that its resources match the
+//!   program's bindings, stays the caller's promise: see
+//!   `Dev::shader`.)
 //! - All state is behind one mutex, so Vulkan's externally synchronized
 //!   objects (the queue, the command pool, descriptor pools) are only ever
 //!   used by one thread at a time. The waits happen outside the lock.
@@ -510,6 +514,9 @@ struct Dev {
     ext: Extensions,
     /// The optional features turned on.
     features: Features,
+    /// How far it goes, for the checks that need it (a dispatch's
+    /// workgroups).
+    limits: Limits,
     /// Nanoseconds per timestamp tick, and the bits a timestamp has.
     timestamps: (f64, u32),
     mem: vk::PhysicalDeviceMemoryProperties,
@@ -530,6 +537,10 @@ struct Dev {
 impl Lookup for Dev {
     fn info(&self, id: u64) -> Option<&ResInfo> {
         self.res.get(&id).map(|r| &r.info)
+    }
+
+    fn limits(&self) -> &Limits {
+        &self.limits
     }
 }
 
@@ -1077,6 +1088,7 @@ impl Dev {
             family,
             ext,
             features,
+            limits: info.limits,
             timestamps: (f64::from(props.limits.timestamp_period), timestamp_bits),
             mem,
             pool,
@@ -2130,12 +2142,25 @@ impl Dev {
         spirv: &[u32],
         label: &str,
     ) -> Result<vk::ShaderModule, GpuError> {
-        if spirv.is_empty() {
-            return Err(crate::invalid(format!("program `{label}` has no SPIR-V")));
-        }
+        // `validate::create_program` has checked this on every path here
+        // already; again, so that no path can skip it.
+        validate::module(spirv, label)?;
         let info = vk::ShaderModuleCreateInfo::default().code(spirv);
-        // SAFETY: the code is the caller's SPIR-V; drivers reject invalid
-        // modules, and validation catches the rest.
+        // SAFETY: `validate::module` has checked what seam can of the
+        // module without a full SPIR-V validator: it is not empty, starts
+        // with the SPIR-V magic number in host order, names a version
+        // Vulkan 1.3 takes (1.0 to 1.6) and a reserved schema word of 0,
+        // and its instructions' word counts tile the code exactly. And
+        // `validate::create_program` has checked that it declares, with an
+        // `OpEntryPoint` of the stage's execution model, the entry point
+        // the pipeline will name. The rest is the caller's promise, as the
+        // crate docs say, since Vulkan does not promise to reject a module
+        // that breaks it: that the module is otherwise valid SPIR-V for
+        // Vulkan (what `spirv-val --target-env vulkan1.3` accepts), needs
+        // only capabilities the device has, and declares only resources
+        // (sets, bindings, descriptor types, push constants) and a
+        // workgroup size that the program's layout and the device's
+        // limits cover.
         unsafe { device.create_shader_module(&info, None) }.map_err(vk_error)
     }
 

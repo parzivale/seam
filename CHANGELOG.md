@@ -4,6 +4,17 @@
 
 ### Fixes
 
+- `seam-ash`: safe calls could reach Vulkan undefined behaviour. Shader
+  code is now checked before Vulkan sees it: it must be SPIR-V (magic,
+  version, header, and every instruction's length), and the named entry
+  point must exist for the stage's execution model; and a dispatch's
+  `groups` must be within `Limits::workgroups`. Both `Ash` and `SimGpu`
+  refuse a failure with `GpuError::Invalid`, through the same checks, so
+  the simulation refuses what the device would (and its indirect
+  dispatches check the counts as it runs, which `Ash` cannot). What stays
+  the caller's to get right (a module otherwise valid, shader resources
+  matching the program, workgroup sizes) is documented. Shader code `&[]`,
+  which examples passed to the simulation, is now refused.
 - The compiler's notes for a missing capability no longer mislead on a
   root. A root missing a scope's route said to "add a `Provide<..>`
   bound"; it now also says to list the acquisition's key under the part

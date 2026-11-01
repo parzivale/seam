@@ -79,7 +79,7 @@ fn a_rust_compute_shader_on_the_gpu_and_in_the_simulation() {
         }
         run.buffer(0).copy_from_slice(&u32_bytes(&numbers));
     });
-    assert_eq!(double(&mut sim, &[], &numbers).unwrap(), doubled);
+    assert_eq!(double(&mut sim, &spirv(), &numbers).unwrap(), doubled);
 
     let Some(mut gpu) = gpu() else { return };
     assert_eq!(double(&mut gpu, &spirv(), &numbers).unwrap(), doubled);
@@ -142,7 +142,7 @@ fn a_rust_vertex_shader_samples_a_heightmap() {
             .map(|c| (c * 255.0).round() as u8);
         run.target().0.copy_from_slice(&color);
     });
-    assert_eq!(height_at(&mut sim, &[], uv).unwrap(), want);
+    assert_eq!(height_at(&mut sim, &spirv(), uv).unwrap(), want);
 
     let Some(mut gpu) = gpu() else { return };
     let got = height_at(&mut gpu, &spirv(), uv).unwrap();

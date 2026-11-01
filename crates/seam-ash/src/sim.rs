@@ -642,13 +642,25 @@ impl Lookup for State {
     fn info(&self, id: u64) -> Option<&ResInfo> {
         self.res.get(&id).map(|e| &e.info)
     }
+
+    fn limits(&self) -> &Limits {
+        &Limits::MINIMUM
+    }
 }
 
 /// A simulated GPU: buffers and images are bytes in memory, uploads,
-/// copies and downloads move them, and every operation is checked as
-/// [`Ash`] checks it. A program runs by the CPU function given for its
-/// label with [`emulate`](Self::emulate); one without does nothing, but is
-/// recorded. A draw that clears clears its target either way. Nothing
+/// copies and downloads move them, and every operation is checked by the
+/// same code [`Ash`] checks it with: resources, ranges, usages, binding
+/// kinds, a program's SPIR-V header, instruction stream and entry point,
+/// and a dispatch's workgroups against [`Limits::MINIMUM`], its limits
+/// (and, which `Ash` cannot, an indirect dispatch's counts). As with
+/// `Ash`, nothing checks that the SPIR-V is otherwise valid, or that its
+/// resources match the program's bindings: see the crate's
+/// [What is checked](crate#what-is-checked).
+///
+/// It never executes SPIR-V. A program runs by the CPU function given for
+/// its label with [`emulate`](Self::emulate); one without does nothing, but
+/// is recorded. A draw that clears clears its target either way. Nothing
 /// waits.
 ///
 /// Every clone is a handle to the same GPU.
@@ -1431,6 +1443,13 @@ impl Perform<DispatchIndirect<'_>> for SimGpu {
         validate::dispatch_indirect(&*state, &op)?;
         let at = op.offset as usize;
         let groups = words(&state.data(op.buffer.raw())[at..at + 12]);
+        // What a real GPU reads at run time, where seam cannot check it,
+        // the simulation reads now, and so can.
+        validate::groups(
+            &*state,
+            "indirect dispatch",
+            [groups[0], groups[1], groups[2]],
+        )?;
         state.dispatch(
             op.program,
             op.bindings,

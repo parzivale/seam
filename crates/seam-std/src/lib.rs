@@ -41,10 +41,11 @@
 //!
 //! # In a root
 //!
-//! In a root, `Std` serves the effects it is listed for and the core gets
-//! exactly those: here, the arguments, file views and standard output, and
-//! not the network or processes. Other handlers sit beside it in the same
-//! root: an async one for what waits, a wrapper's, a program's own.
+//! In a root, `Std` answers the effects it is listed for: here, the
+//! arguments, file views and standard output. The root routes those to it;
+//! what the core does is still what its bounds name. Other handlers sit
+//! beside it in the same root: an async one for what waits, a wrapper's, a
+//! program's own.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "fs", feature = "io-std", feature = "env"))] {
@@ -116,7 +117,8 @@
 //!
 //! Nothing stops an async core on a runtime from using `Std`, and that is
 //! fine for operations that never wait: `Now`, `WallClock`, `Var`, `Args`,
-//! `CurrentDir`, `TempDir`, `SetVar`, `RemoveVar` and `FillRandom`.
+//! `CurrentDir`, `TempDir` and `FillRandom` (and `SetVar` and `RemoveVar`
+//! from `env::WritableEnv`).
 //! Everything else (files, sockets, processes, stdio, sleeping, channels,
 //! threads, DNS) blocks the runtime's thread for as long as it takes, which
 //! stalls every task on that thread. Under a runtime, take those from

@@ -81,7 +81,8 @@
 //!
 //! A [`Root`] is how a program chooses, at its edge: one capability built
 //! from handlers, each listed with the effects it serves (by their keys in
-//! [`effects`]), granting a core exactly those. A root mixes real handlers,
+//! [`effects`]), so each operation is routed to the part listed for it.
+//! What a core can do is still what its bounds name. A root mixes real handlers,
 //! simulated ones and the program's own, sync and async:
 //!
 //! ```
@@ -163,22 +164,10 @@
 //! ```
 //!
 //! When the body returns `Ok`, the resource is committed (here, renamed
-//! into place) and any error from that is returned. When it returns `Err`,
-//! panics, or (with [`acquire_async`](AsyncProvide::acquire_async)) is
-//! cancelled, the resource is rolled back. Providers make dropping a
-//! resource equal rolling it back, so a cancellation at any `.await` never
-//! commits half a result. Tasks follow the same rule: a scope waits for its
-//! task on success and aborts it otherwise.
-//!
-//! Opening and closing are operations, [`Opening`] and [`Closing`], and
-//! `Provide` is the pair of them, so a scope works wherever operations do:
-//! async, through a [`Root`], through a wrapper. A scope that changes
-//! nothing outside itself, such as reading a file through a
-//! [`View`](ops::fs::View), is a query: [`Lend`] it, from shared access.
-//! See [`acquire`] for details.
-//!
-//! When a body's only error path is a `?`, Rust may not be able to infer its
-//! error type; end it with `io::Result::Ok(..)` (or your error type).
+//! into place); when it returns `Err`, panics or is cancelled, it is rolled
+//! back. A scope that changes nothing outside itself is [`Lend`]ed, from
+//! shared access. See [`acquire`] for the rules, and the resources guide in
+//! `_docs` for a walk through them.
 //!
 //! # Guides
 //!
@@ -234,7 +223,7 @@
 //! | `tokio` | `seam::tokio`: `Tokio` |
 //! | `smol` | `seam::smol`: `Smol` |
 //! | `futures` | `seam::futures`: `Futures`, `Executor`, and futures-rs' API |
-//! | `test` | `seam::test`: `Sim`, `AsyncSim`, `ThreadSim`; with the other crates on, their world-file blocks |
+//! | `test` | `seam::test`: `Sim`, `rt::AsyncSim`, `threads::ThreadSim`; with the other crates on, their world-file blocks |
 //! | `jiff`, `jiff-bundled` | `seam::jiff`; `jiff-bundled` adds `Bundled`, the compiled-in tz database |
 //! | `rand`, `uuid`, `dirs` | `seam::rand`, `seam::uuid`, `seam::dirs` |
 //! | `tracing`, `notify`, `reqwest`, `sqlx`, `ash` | that module, with its real handler (`reqwest` with rustls; `sqlx` with SQLite on Tokio, and on smol with `smol`) |

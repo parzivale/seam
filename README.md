@@ -175,7 +175,8 @@ A program's edge can hand its core one capability built from parts: a
 `Root`. Each part lists the effects it serves, by their keys
 (`effects::Now`, `effects::View`, `effects::Open<WriteOnly>`, ...), so one
 root can mix handlers, sync and async parts, simulated parts, and the
-program's own effects, and grants the core exactly what it lists:
+program's own effects. The root routes each operation to the part listed
+for its effect; what the core can do is still what its bounds name:
 
 ```rust
 use seam::effects as fx;
@@ -195,9 +196,10 @@ tuple struct (`Pool<fx::Query>(4)`), a struct literal
 (`Sim<fx::Args, fx::View>::from_world(WORLD)?`). Those four are all there
 is.
 
-A core asking for an effect the root does not list fails to compile: "the
-root `Parts<..>` has no part for `fx::Open<WriteOnly>`". `Open` is keyed by
-its mode, so a part can be granted reading without writing.
+A core asking for an effect the root does not list fails to compile, as
+nothing is wired to answer it: "the root `Parts<..>` has no part for
+`fx::Open<WriteOnly>`". Listing the effect adds the route. `Open` is keyed by
+its mode, so reading and writing a file can be routed to different parts.
 
 Each handler covers only what it is for: Tokio and smol have no
 environment or randomness, so a Tokio or smol program takes those from

@@ -7,7 +7,8 @@
 //! and so on. The root forwards each operation to the part listed for its
 //! effect, in whichever form (sync, async, `Send`) that part implements it.
 //! So one root can mix handlers, sync and async parts, simulated parts and
-//! a program's own, and grants the core exactly the effects it lists:
+//! a program's own. The root only wires them: a core can do what its
+//! bounds name, and the root decides which part answers each:
 //!
 //! ```
 //! # #[cfg(feature = "time")] {
@@ -63,9 +64,11 @@
 //! # }
 //! ```
 //!
-//! The clock could also tell the time, but this root does not list
-//! `effects::Now`, so a core given it cannot ask: "the root `Parts<..>` has
-//! no part for `effects::Now`".
+//! A root serves only the effects it lists. Here `effects::Now` is not
+//! wired, though the clock could tell the time, so using the root where
+//! `Inspect<Now>` is needed fails to compile: "the root `Parts<..>` has no
+//! part for `effects::Now`". That is a missing route; listing the effect
+//! adds it.
 //!
 //! ```compile_fail,E0277
 //! # #[cfg(feature = "time")] {
@@ -338,8 +341,8 @@ where
 /// ]
 /// ```
 ///
-/// The brackets name the effects a part serves, and the root grants only
-/// those, whatever else the part could do. Inside `root!`, `Name<..>`
+/// The brackets name the effects a part serves: the root routes those to
+/// it and no others, whatever else the part could do. Inside `root!`, `Name<..>`
 /// always lists effects, so a part whose type is generic is built by a
 /// constructor or a struct literal of that type. Each effect is served by
 /// one part; a root has at most 32 parts. Its struct is generated, and is

@@ -31,8 +31,14 @@ assert_eq!(root.inspect(Now).since_epoch().as_secs(), 0);
 
 The root is a capability like any other: pass `&mut root` (or `&root`) to
 a core. It forwards each operation to the part listed for its effect, and
-grants the core exactly the listed effects, whatever else a part could do.
-Above, `Std` could also open files, but the root does not let a core do so.
+that is all it does: it builds and wires the program's world. What a core
+can do is what its bounds name, and listing effects only decides which part
+answers each. Above, `Std` could also open files, but no file effect is
+routed to it, so a core bounded on one would need it listed.
+
+A root is most useful as one named value that builds the world for `main`
+(see [Naming the root's type](#naming-the-roots-type)); a test builds
+another, from simulated parts, with the same keys.
 
 ## The four forms
 
@@ -78,19 +84,23 @@ assert_eq!(root.inspect(Now), Instant::EPOCH);
 # fn main() {}
 ```
 
-A generic type's parameters are inferred from the value, as in
-`FileStore<Get, Put>::new(Std, path)`, which builds a `FileStore<Std>`.
-Anything else is a compile error that lists the four forms.
+Inside `root!`, `Name<..>` always lists effects, so a part whose type is
+generic is built with a constructor or a struct literal, and its
+parameters are inferred from the value: `FileStore<Get, Put>::new(Std,
+path)` builds a `FileStore<C, F, R>` with `C = Std`, and `F` and `R` the
+file types `Std` hands out. Anything else is a compile error that lists
+the four forms.
 
 ## Keys
 
 A key is a marker type naming one effect. seam's are all in
 [`effects`](crate::effects), one per operation and named after it:
-`effects::Var`, `effects::Now`, `effects::TcpBind`, `effects::View`. Two
+`effects::Var`, `effects::Now`, `effects::TcpBind`, `effects::View`. Three
 details:
 
 - `Open` is keyed by its mode, so reading and writing a file are separate
-  grants: `effects::Open<ReadOnly>`, `effects::Open<WriteOnly>`.
+  keys, and can be routed to different parts: `effects::Open<ReadOnly>`,
+  `effects::Open<WriteOnly>`.
 - A scope routes by its acquisition: listing `effects::View` serves both
   opening and closing a `View`. A timed operation, `Timeout<O>`, routes as
   `O` does.
@@ -127,12 +137,15 @@ let _root = seam::root![Std<fx::Args, fx::View, fx::OpenStdout>];
 ```
 
 Listing one effect under two parts is a compile error ("conflicting
-implementations"), and so is a core asking for an effect the root does not
-list:
+implementations"). So is passing the root to a core bounded on an effect
+the root does not list, since no part is wired to answer it:
 
 ```text
 error[E0277]: the root `Parts<..>` has no part for `fx::Open<WriteOnly>`
 ```
+
+That is a missing route, not a refusal: list the effect under the part
+that should serve it.
 
 ## Reaching a part
 

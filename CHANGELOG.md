@@ -20,6 +20,10 @@
   a timed operation that breaks it (a request sent before its reply is
   awaited) and how not to.
 - The guide to effects of your own gains natively async handlers.
+- Roots are described as what they are: wiring, the one value that builds
+  a program's world and routes each operation to the part that answers it.
+  The docs had called a root a grant restricting a core; what a core can
+  do is what its bounds name.
 
 ## 0.8.0
 

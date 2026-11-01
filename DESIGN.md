@@ -617,7 +617,12 @@ reading it can finish; a `Timeout<Wait>` that expires has closed it too.
 ## Roots
 
 A `Root<A>` is one capability made of parts: `A` is a struct of them, and
-each part lists the effects it serves. Every operation that goes through a
+each part lists the effects it serves. A root is wiring: the one value
+that builds the program's world at the edge, and routes each operation to
+the part that answers it. It is not the audit. What a core can do is what
+its bounds name (and the clippy template keeps it from reaching around
+them); a root that lists more than a core uses is unused wiring, not a
+wider grant. Every operation that goes through a
 root names its effect by a marker type, its key (`Effect`): seam's keys are
 all in `seam_core::effects`, one per operation and named after it, and a
 program's own effect is usually its own key. Operations on handles (`Read`,
@@ -625,10 +630,11 @@ program's own effect is usually its own key. Operations on handles (`Read`,
 them itself. A scope routes by its acquisition, and a timed operation as
 the operation does.
 
-Keys are per effect, not per group, so the root is a precise grant: a core
-given it can perform exactly the listed effects, whatever else a part could
-do. `Open` is keyed by its mode (`effects::Open<ReadOnly>`), since reading
-and writing a file are different grants; nothing else needed a parameter.
+Keys are per effect, not per group, so each effect can be routed to its
+own part: the clock from a simulation and the network from Tokio, say.
+`Open` is keyed by its mode (`effects::Open<ReadOnly>`), so reading and
+writing a file can be served by different parts; nothing else needed a
+parameter.
 A key is a separate type, rather than the operation itself, because most
 operations are generic (`Var<'a>`, `Open<'a, M, F>`) and a root needs one
 name for all their instances.
@@ -662,8 +668,9 @@ Sim<fx::Now>::from_world(W)?, Pool<fx::Query>(4)]`. Each is built as Rust
 builds a value of its type (a unit struct, a tuple struct, a struct
 literal, or one of the type's constructors), and nothing else: no free
 expression and no inference beyond a generic type's own parameters. The
-root grants exactly the listed effects, so no wrapper restricts the part
-itself. The keys are in brackets because the `Pick` impls must name them:
+root routes only the listed effects to a part, whatever else the part
+could do, so a whole handler is listed as it stands. The keys are in
+brackets because the `Pick` impls must name them:
 routing by `<H as Effect>::Key` would work only for a handler of the
 root's own crate, since Rust's overlap check does not resolve a projection
 through another crate's impls, and two upstream handlers' impls would
@@ -689,7 +696,8 @@ has no singleton or lock: roots are built at the edge, and the clippy template
 is what keeps cores from reaching for effects directly.
 
 Alternatives explored and set aside are kinds, a key per group of
-operations (`kinds::Fs`), which granted a part every effect in its group;
+operations (`kinds::Fs`), which routed a whole group to one part, so a
+group could not be split across parts;
 fixed per-domain slots (`Root<Env, Time, Fs, ...>`: no room for a program's
 own effects); a tuple with type-level keys (two root types and bad errors);
 an `effect!` macro generating keys and handlers, which a key per effect in
@@ -742,11 +750,6 @@ Not implemented yet:
   that reads files). It needs a per-handler `Instant<O>` marker for the
   operations that never wait, and checks after monomorphization; users
   would run it with `cargo dylint`.
-- **Roots are wiring, not grants.** A core's bounds are the audit; a root
-  is the one value that builds and wires the program's world. The docs
-  still call a root a precise grant (**Roots** above, and `root.rs`'s
-  module docs and `compile_fail` example) and should say this instead,
-  leading with a named root and its constructors.
 - **Polish.** An optional run-time message on `io::Error` behind `alloc`;
   `Sim::list_dir` for tests; buffer-filling forms of the std-only
   primitives that still return owned data (`Args`, `Var`, `NextEntry`).

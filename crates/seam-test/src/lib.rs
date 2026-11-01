@@ -34,7 +34,7 @@
 //! # In a root
 //!
 //! A test builds the same root as the program, with the same keys, from
-//! simulated handlers: so the core is given exactly what it is given in
+//! simulated handlers: so the same core runs against the same keys as in
 //! production. Every clone of a `Sim` is a handle to one world, so a part
 //! of the root and the test's own handle see the same state.
 //!

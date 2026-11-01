@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- The guide to effects of your own says how to give an operation a
+  timeout: `TimesOut` on the operation, `Timeout<Op>` on each handler that
+  can cut it off safely, and what "safely" means.
+- `Wait` says that a timed wait which gives up has still closed the child's
+  standard input.
+
 ## 0.8.0
 
 Samplers, rendering state and images of every shape for the GPU, shaders

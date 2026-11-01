@@ -543,7 +543,8 @@ what lets a timed-out send hand its value back (`SendError::Full(value)`),
 which a generic `Elapsed` could not. A timeout of zero is a non-blocking
 attempt, so the `Try*` operations are `Timeout` with zero, kept for clarity.
 
-Expiry has no effect, which each handler gets differently:
+Expiry has no effect (bar `Wait`'s, below), which each handler gets
+differently:
 
 - **seam-std** sets the socket's own read or write timeout around the call
   (zero: nonblocking), and waits on condvars with a deadline for channels and
@@ -565,6 +566,51 @@ On the runtime and the thread scheduler, a timer that loses its race is
 removed. Otherwise it would still move the clock when nothing else is left
 to run, and a deadlock would be reported later than it happened; the tests
 check for exactly that.
+
+### One impl per timed operation, on purpose
+
+Each handler writes `Timeout<O>` by hand for each of its handles and each
+operation `O` it can time: seam-tokio has 21 such impls, most of them a
+race against `tokio::time::timeout`. That repetition is kept on purpose.
+A timed operation is correct only if cutting it off mid-wait has no effect
+(the untimed future is cancel-safe), and that is a property of one
+handler's implementation of `O`, not of `O`: the same operation can be
+safe to cut off on one handler and not on another. So each impl is the
+decision that this handle's `O` is safe to time, made where that can be
+checked, with a comment when the reason is not obvious
+(`seam-tokio/src/timeouts.rs` says why each of its calls is cancel-safe).
+The cases that need more than a race keep it: a timed send reserves room
+first, so a send that gives up still has its value to hand back.
+
+Considered and set aside:
+
+- **One generic impl per handle**, through an `Expires` trait (an expiry
+  that needs no operation) and a core macro stamping
+  `AsyncPerform<Timeout<O>>` for every `O: Expires` a handle performs. It
+  compiled and passed in a prototype. But a stamp makes the "safe to time"
+  decision for every waiting operation on the handle at once, including
+  ones added later, which nobody then checks: an operation that reads a
+  header and then a body would lose the header to a timeout landing
+  between the two, and a query sent before its reply is awaited would run
+  and still report giving up. It also could not be one blanket impl in
+  core, since that overlaps the lift from sync (`E0119`), and it made
+  `Expires` and `TimesOut` a breaking choice for third-party operations.
+- **`Timed<H>`**, a wrapper performing each operation as `Timeout<O>` with
+  a duration fixed when built, so a core could bound on the untimed
+  operation. It hid the timeout from the bound: a core bounded on
+  `Perform<RecvMsg<T>>` would get `RecvError::Empty`, which nothing in its
+  signature suggests, against the secondary goal (**Goal** above). A core
+  that lets its caller choose takes the duration as a parameter instead.
+
+Benched, for later: `timed(d, future)`, a race that does not cancel. When
+the timer wins it hands the operation's future back, still pending, so the
+core can stop waiting without stopping the operation (and nothing is lost:
+a send keeps its value). It needs no cancel safety, but works only where a
+handler really suspends, and needs the timer from a second capability.
+
+One timed operation does have an effect when it gives up: `Wait` closes
+the child's standard input first, on every handler, so that a child
+reading it can finish; a `Timeout<Wait>` that expires has closed it too.
 
 ## Roots
 
@@ -674,7 +720,8 @@ Not implemented yet:
   (`signal-hook` or `ctrlc`). Other signals (`SIGTERM`, `SIGHUP`, or any by
   number) on every handler, for graceful shutdown.
 - **Time.** `SleepUntil(Instant)` and an interval timer, so a periodic loop
-  does not drift.
+  does not drift. `timed(d, future)`, a race that hands the loser back
+  instead of cancelling it (benched; see **Timeouts**).
 - **Network.** TCP options (`nodelay`, keepalive, TTL); connected UDP
   (`connect`, `send`, `recv`), broadcast and multicast; Unix domain
   sockets. Tokio streams shut down only their write half; shutting down

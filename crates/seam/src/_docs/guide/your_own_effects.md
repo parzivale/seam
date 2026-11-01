@@ -351,8 +351,9 @@ serves many) is set up, checked and written out once.
 
 - **Async handlers** implement `AsyncInspect` / `AsyncPerform`, and the
   `Send` forms for multithreaded runtimes, returning
-  `impl Future<Output = ..> + Send`. A sync handler gets all three through
-  the lifts.
+  `impl Future<Output = ..> + Send`. A sync handler gets the async forms
+  through the lifts, and the `Send` forms too when it is `Send` (for
+  `Perform`) or `Sync` (for `Inspect`) and the operation is `Send`.
 - **Effects built from other effects.** A handler can hold another
   capability and perform through it: a store kept in files is a
   `FileStore<C>` whose `Put` writes through `C`'s `CreateAtomic`. It then
@@ -368,3 +369,74 @@ serves many) is set up, checked and written out once.
   `Perform<Opening<A>>` and `Perform<Closing<A>>` (or `Inspect`, for a
   scope that changes nothing outside itself). Dropping the resource must
   roll it back; only closing commits.
+
+## Operations that wait
+
+An operation that can wait (for a job, a reply, a peer) can be given a
+[`Timeout`](crate::ops::time::Timeout), which a core names in its bound:
+`Perform<Timeout<NextJob>>`. Two things make that work, one on the
+operation and one on each handler.
+
+The operation implements [`TimesOut`](crate::ops::time::TimesOut), saying
+what giving up looks like, in the operation's own outcome type. An
+operation that owns a value gives it back there (a timed-out send returns
+the message it could not send).
+
+Each handler implements `Timeout<Op>` itself, for each handle that can
+time it. That impl is a promise: **an operation that gives up had no
+effect**. On an async handler it is usually a race of the untimed future
+against the handler's timer, and the race drops the untimed future when the
+timer wins, so it holds only if dropping that future partway does nothing:
+a reply already read, a request already sent, a value already taken would
+all be lost. Time an operation only where you have checked that, and say
+why in a comment; where it cannot hold, either do not offer the timed form
+or document the effect, as seam's `Wait` does (it closes the child's
+standard input first, even when it gives up). A fake that never waits
+expires at once, without moving any clock.
+
+```rust
+# #[cfg(feature = "time")] {
+use core::time::Duration;
+use seam::{Capability, Effect, Operation, Perform};
+use seam::ops::time::{Timeout, TimesOut};
+
+/// Take the next job, waiting for one.
+pub struct NextJob;
+impl Operation for NextJob {
+    type Outcome = Option<u32>;
+}
+impl Effect for NextJob {
+    type Key = NextJob;
+}
+/// Giving up is no job.
+impl TimesOut for NextJob {
+    type Expired = Option<u32>;
+    fn timed_out(self) -> Option<u32> {
+        None
+    }
+}
+
+/// A fake queue. It never waits, so a timed take that finds nothing
+/// expires at once; taking a job is all it does, so giving up has no effect.
+pub struct Queue(Vec<u32>);
+impl Capability for Queue {}
+impl Perform<Timeout<NextJob>> for Queue {
+    fn perform(&mut self, op: Timeout<NextJob>) -> Option<u32> {
+        self.0.pop().or_else(|| op.op.timed_out())
+    }
+}
+
+/// The core says it waits with a timeout, and takes the duration from its
+/// caller.
+fn next<C: Perform<Timeout<NextJob>>>(c: &mut C, wait: Duration) -> Option<u32> {
+    c.perform(Timeout::new(wait, NextJob))
+}
+
+let mut queue = Queue(vec![7]);
+assert_eq!(next(&mut queue, Duration::from_secs(1)), Some(7));
+assert_eq!(next(&mut queue, Duration::from_secs(1)), None);
+# }
+```
+
+A timed operation routes through a root as the operation does: listing
+`NextJob` serves `Timeout<NextJob>` too.

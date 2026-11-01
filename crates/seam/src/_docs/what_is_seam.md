@@ -49,8 +49,12 @@ Three things follow:
   deterministic, and concurrency bugs are reproduced from a seed.
 - **Signatures are an audit.** A function's bounds list everything it can
   do. A core bounded on `Open<'a, ReadOnly, F>` cannot write a file, and
-  one with no network bounds cannot reach the network. A root only wires
-  handlers together; the core's bounds are what to read.
+  one with no network bounds cannot reach the network through seam. That
+  holds while the core stays generic over its capability and does not
+  call std or Tokio itself, which Rust does not stop; copying the
+  repository's `templates/clippy.toml` into the core's crate is what bans
+  those calls (see [What seam is not](#what-seam-is-not)). A root only
+  wires handlers together; the core's bounds are what to read.
 - **Handlers are interchangeable.** The same core runs on std, on Tokio,
   in the simulation, or on a mix of them through a [`Root`](crate::Root).
 
@@ -143,11 +147,26 @@ so the atomicity is part of the signature rather than a law.
 | traits per dependency (`trait Clock`, `trait Store`) | yes, per project | yes | no | each project writes its own, with no shared handlers or simulation |
 | `cap-std` | capability values for files and sockets | no | no | security, not testing: real effects only |
 
-The closest everyday comparison is the last-but-one row: injecting a
-`Clock` trait so a test can pass a fake one. seam is that idea made
+The closest everyday comparison is the traits-per-dependency row: injecting
+a `Clock` trait so a test can pass a fake one. seam is that idea made
 uniform: one set of operation types for every effect, handlers that
 implement all of them, a simulation that implements all of them
 deterministically, and a way to combine handlers per effect.
+
+A team choosing a testing approach will also weigh tools that are not
+effect systems:
+
+| Tool | What it gives | How seam differs |
+|---|---|---|
+| `mockall` | generated mocks of your own traits, with per-call expectations (called with these arguments, this many times, in this order) | seam has no expectations: a test runs the core on a simulated world and checks the world's state afterwards. For asserting exactly which calls were made, `mockall` is the better fit |
+| `turmoil` | deterministic simulation of a network of hosts for Tokio code, with partitions, latency and a simulated clock | `turmoil` works with existing Tokio code, swapping in its own `net` types, with no rewrite against traits; seam asks the core to be written against bounds, and in return simulates files, time, randomness, the environment and commands as well as the network, and runs the same core on std or smol |
+| `loom` | exhaustive model checking of atomics, `Mutex`, `Arc` and the other sync primitives, under the C11 memory model | `loom` explores every interleaving (within its bounds) and weak-memory behaviour; seam's schedulers try one interleaving per seed and switch only at seam operations, so they find races a sweep happens to hit and say nothing about atomics' ordering. For a lock-free structure, `loom` is the tool |
+| `madsim` | a deterministic, seeded runtime that stands in for Tokio (and some crates built on it) at build time | close to seam's simulated runtime in spirit, and like `turmoil` it takes existing Tokio code; seam makes the effects explicit in the core's signature instead of swapping the runtime under it |
+| `shuttle` | randomised (and PCT) scheduling of threads and async tasks over its own sync and thread primitives, replayable from a schedule | closest to seam's thread and task schedulers; `shuttle` has more search strategies, while seam schedules at every effect, not just sync primitives, and its threads see the simulated world |
+
+These combine with seam rather than exclude it: a `loom` test of a
+handler's internals, or a `mockall` mock of a trait outside seam, sits
+next to tests of a core on `Sim`.
 
 ## What it costs
 
@@ -160,7 +179,22 @@ deterministically, and a way to combine handlers per effect.
   (`write_all`, `write_all_async`, `write_all_send`).
 - **Discipline at the edge.** The clippy template is a convention, not a
   guarantee.
+- **A recent compiler.** The workspace's `rust-version` is 1.99.
+- **Compile time.** Cores are generic, so each is monomorphized once per
+  handler it runs on (production, `Sim`, any fakes), and deep bounds give
+  the trait solver more to do. Expect longer builds than the same code
+  written against std directly.
+- **Breaking releases.** seam is 0.x, and minor releases have broken the
+  API (each one's "Breaking" list is in `CHANGELOG.md`).
+- **Libraries that do their own I/O.** A crate that opens its own sockets
+  or files (`axum`, `hyper`, `tonic`) sits outside the seam: what it does
+  is not in a core's bounds and not simulated, unless it is wrapped as an
+  effect the way `seam-reqwest` and `seam-sqlx` wrap HTTP requests and
+  SQL.
 
-In return, a core is plain Rust, on stable, with no allocation or dynamic
-dispatch added, that runs on any handler and is tested on a simulated
-world.
+In return, a core is plain Rust, on stable, that runs on any handler and
+is tested on a simulated world. Routing to a handler adds no allocation
+or dynamic dispatch, but some handlers and helpers do: Tokio and smol
+allocate a buffer per `ReadAt`, `Spawn::boxed` boxes its future, and an
+atomic write builds a temporary path. [Costs](crate::_docs::guide::costs)
+lists what seam does that the std call would not.

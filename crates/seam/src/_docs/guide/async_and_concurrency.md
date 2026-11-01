@@ -233,9 +233,14 @@ rt.block_on(|mut sim| async move {
   clock jumps to the earliest deadline.
 - **Seeded scheduling.** `Runtime::with_seed(sim, seed)` picks the next
   ready task from a seed. The same seed gives the same interleaving; loop
-  over seeds to explore others, and replay a failure from its seed.
+  over seeds to explore others, and replay a failure from its seed. This
+  seed only orders tasks: random numbers come from the `Sim`'s own seed
+  (`Sim::with_seed`, or a world file's `seed`), which it never changes.
 - **Deadlocks.** With no task ready and no timer set, `block_on` panics
-  and `try_block_on` returns `Deadlock`, instead of hanging.
+  with a message naming the schedule seed, and `try_block_on` returns
+  `Deadlock`, instead of hanging. An assertion does not know the seed, so
+  put it in the message: `assert_eq!(got, want, "seed {seed}")`. See
+  [replaying a failure](crate::_docs::guide::testing#seeds-and-replaying-a-failure).
 - **Between runs.** `rt.with_sim(|sim| ..)` sets the world up before a run
   and inspects it after.
 - **During a run.** `AsyncSim::with_sim(|sim| ..)` reaches the world from
@@ -286,8 +291,84 @@ for seed in 0..8 {
 Blocking operations (receives, sends to a full channel, joins, reads,
 accepts, `CtrlC`) block the simulated thread until another makes them
 possible, `Sleep` uses the same jumping virtual clock, and a deadlock is
-reported. An `Update` holds its cell for the whole closure, as a mutex
-would.
+reported, naming the schedule seed to replay it with. As on the runtime,
+the seed only orders threads; random numbers come from the `Sim`'s seed.
+An `Update` holds its cell for the whole closure, as a mutex would.
+
+### Sharing a receiver
+
+Senders clone; a receiver does not. It is single-consumer, on every
+handler. To share one between workers, put it in a `Share` cell and
+receive inside `Update`: the cell lets one worker at a time hold the
+receiver, and a worker blocked receiving holds it until a message arrives
+(or every sender is gone, which then ends each worker's loop in turn).
+
+A generic sync core cannot name the type of a closure it would spawn,
+and `Spawn<F, H>` in its bound needs one. Take the closure from a factory
+argument instead: `F` stays a type parameter, and the caller's closure
+fixes it.
+
+```rust
+# #[cfg(all(feature = "test", feature = "rt", feature = "sync"))] {
+use seam::prelude::*;
+use seam::ops::sync::{Channel, RecvMsg, SendMsg, Share, Update};
+use seam::ops::task::{Join, JoinError, Spawn};
+use seam::test::Sim;
+use seam::test::threads::sync::{Receiver, Sender, Shared};
+use seam::test::threads::{JoinHandle, Threads};
+
+/// Runs two workers, each built by `worker`, and adds up their results.
+fn sum_with_two<C, F, H>(c: &mut C, worker: impl Fn() -> F) -> Result<u64, JoinError>
+where
+    C: Provide<Spawn<F, H>>,
+    H: Perform<Join<u64>>,
+{
+    c.acquire(Spawn::new(worker()), |c, a| {
+        c.acquire(Spawn::new(worker()), |_, b| {
+            Ok(a.perform(Join::new())? + b.perform(Join::new())?)
+        })
+    })
+}
+
+for seed in 0..8 {
+    let total = Threads::with_seed(Sim::new(), seed).run(|mut sim| {
+        let (mut tx, rx): (Sender<u64>, Receiver<u64>) = sim.perform(Channel::unbounded());
+        let jobs: Shared<Receiver<u64>> = sim.perform(Share::new(rx));
+        for n in 1..=10 {
+            tx.perform(SendMsg(n)).unwrap();
+        }
+        drop(tx);
+        sum_with_two::<_, _, JoinHandle<u64>>(&mut sim, || {
+            let mut jobs = jobs.clone();
+            move || {
+                let mut recv = |rx: &mut Receiver<u64>| rx.perform(RecvMsg::new());
+                let mut sum = 0;
+                while let Ok(n) = jobs.perform(Update::new(&mut recv)) {
+                    sum += n;
+                }
+                sum
+            }
+        })
+        .unwrap()
+    });
+    assert_eq!(total, 55, "seed {seed}");
+}
+# }
+```
+
+On `Std` the same core spawns OS threads, with
+`seam::stdlib::task::JoinHandle<u64>` for `H`.
+
+### `seam::io::Error` is not `std::io::Error`
+
+seam's operations report `seam::io::Error` (`seam::io::Result`), a type of
+its own that works without std. A task or thread whose body returns
+`std::io::Result` does not mix with one returning `seam::io::Result`: give
+them one error type. With std, both directions convert with `From`, so `?`
+does it: `?` on a `std::io::Result` in a function returning
+`seam::io::Result` keeps the original error as the source, and `?` on a
+seam result in a function returning `std::io::Result` converts the other
+way.
 
 ## Timeouts
 

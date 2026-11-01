@@ -284,7 +284,7 @@ scope_trait! {
         message = "`{Self}` cannot provide `{A}` asynchronously",
         label = "missing capability `AsyncProvide<{A}>`",
         note = "add an `AsyncProvide<{A}>` bound, or pass a value that implements it",
-        note = "if `{Self}` is a handler, a sync `Provide<{A}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+        note = "if `{Self}` is a handler, a sync `Provide<{A}>` also works here, given `impl Capability for {Self} {{}}`",
         note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     AsyncProvide: AsyncPerform, perform_async;
@@ -299,7 +299,7 @@ scope_trait! {
         message = "`{Self}` cannot provide `{A}` from a `Send` future",
         label = "missing capability `SendProvide<{A}>`",
         note = "add a `SendProvide<{A}>` bound, or pass a value that implements it",
-        note = "if `{Self}` is a handler, a sync `Provide<{A}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+        note = "if `{Self}` is a handler, a sync `Provide<{A}>` also works here, given `impl Capability for {Self} {{}}`",
         note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     SendProvide: SendPerform;

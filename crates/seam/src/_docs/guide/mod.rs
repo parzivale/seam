@@ -14,6 +14,7 @@
 //! 7. [`costs`]: what seam does that the std call it stands for would not.
 
 #[doc = include_str!("getting_started.md")]
+#[allow(clippy::test_attr_in_doctest)] // its tests module is shown, not run
 pub mod getting_started {}
 
 #[doc = include_str!("roots.md")]

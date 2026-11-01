@@ -71,6 +71,18 @@
   where an operation's outcome type is, that a read-only request is safe
   to cut off, that a handler built on another capability times its waits
   through it, and how to name a store whose types cannot be inferred.
+- Claims that oversold, corrected: a schedule can reach any interleaving
+  and each seed picks one, so sweeping seeds explores many, not all; and
+  some handlers and helpers do allocate (the costs guide says which).
+  What seam is compares it with mockall, turmoil, loom, madsim and
+  shuttle, saying where each is better, and lists the costs to weigh
+  (Rust 1.99, long bounds, compile time, breaking minor releases, and
+  libraries that do their own I/O sitting outside the seam). seam-ash
+  says what both GPU handlers check and what they cannot, how to compile
+  WGSL with naga, how entry points are named, that `groups` counts
+  workgroups, and what rust-gpu needs. Testing distinguishes the schedule's
+  seed from the random numbers', shows the deadlock message, and the async
+  guide shows a worker pool sharing a receiver.
 
 ## 0.8.0
 

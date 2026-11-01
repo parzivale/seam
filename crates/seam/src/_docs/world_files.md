@@ -165,6 +165,11 @@ an expected block holds the same way inside it. The rows above with their
 own rules (`unset`, `absent`, exact output, the exact `ran` list) are
 checks of their own.
 
+A `dir` expectation checks only the entries it lists, and ignores any
+others in the directory: there is no "exactly these entries" form. To
+check that something is gone, expect it `absent`, inside the `dir` block
+(`dir "/tmp/out" { absent scratch.txt }`) or with its whole path.
+
 A failure names the expectation's line and what differs:
 
 ```text
@@ -219,7 +224,9 @@ assert_eq!(
 ```
 
 A block whose feature is off is an error naming the feature
-("`net` needs seam-test's `net` feature"). Expectations that cannot be read
+("`net` needs seam-test's `net` feature (`net` on seam)"): through the
+`seam` crate, enable seam's feature of the same name, which turns on
+seam-test's. Expectations that cannot be read
 are reported as a single failure, at their line.
 
 ## Blocks of other parts

@@ -198,11 +198,12 @@ is.
 
 A core asking for an effect the root does not list fails to compile, as
 nothing is wired to answer it. For an operation, rustc says "the root
-`main::Parts<Std>` has no part for `seam::effects::Var`"; for a scope
-(`write_file` on `root![Std<fx::View>]`), "`Root<main::Parts<Std>>` cannot
+`Parts<Std>` has no part for `seam::effects::Var`"; for a scope
+(`write_file` on `root![Std<fx::View>]`), "`Root<Parts<Std>>` cannot
 provide `seam::ops::fs::Open<'a, WriteOnly, _>`", with the note "if
-`Root<main::Parts<Std>>` is a root, list the acquisition's key under the
-part that should serve it (for `Open` in mode `M`: `effects::Open<M>`)".
+`Root<Parts<Std>>` is a root, list the acquisition's key under the part
+that should serve it (for `Open` in mode `M`: `effects::Open<M>`)". (With
+two roots in one function, rustc qualifies the name: `main::Parts<Std>`.)
 Either is a missing route, not a refusal: listing the key (`fx::Var`,
 `fx::Open<WriteOnly>`) adds it. `Open` is keyed by its mode, so reading
 and writing a file can be routed to different parts.
@@ -363,7 +364,8 @@ threads.run(|mut sim| run(&mut sim)); // `sim` is a cloneable `ThreadSim`
 
 - Every effect is a scheduling point, where the seed picks which runnable
   thread continues. Threads can only share state through seam's cells and
-  channels, so this reaches every interleaving a core can observe.
+  channels, so a schedule can reach any interleaving a core can observe.
+  Each seed picks one; sweeping seeds explores many, not all.
 - Receives, sends to a full channel, joins, reads, accepts and `CtrlC`
   block the simulated thread until another makes them possible; `Sleep`
   uses the same jumping virtual clock; deadlocks are reported.

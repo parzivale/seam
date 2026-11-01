@@ -26,6 +26,13 @@ the disk once.
 and with std the `std::io::Error` it came from: the message is what makes an
 error readable without std. Without std it is 24 bytes.
 
+It is a distinct type from `std::io::Error`, so code that mixes the two
+converts at the boundary. With std, `From` goes both ways, so `?`
+converts in either direction: `std::io::Error` into seam's keeps the
+original as its source, and seam's into std's gives back that original,
+or a new one with its kind and message. The two `ErrorKind`s convert
+both ways too.
+
 ## Roots and async
 
 Forwarding through a [`Root`](crate::Root) is free for the sync forms and

@@ -10,7 +10,9 @@ allocation.
 
 Everything in a `Sim` is decided by its seed and the calls made on it. The
 same seed and the same calls give the same random numbers, the same clock
-readings and the same results, in the same order, on every machine.
+readings and the same results, in the same order, on every machine. The
+simulated runtime and threads take a second seed, for their schedule: see
+[seeds](#seeds-and-replaying-a-failure).
 
 ```rust
 # #[cfg(all(feature = "test", feature = "random"))] {
@@ -38,7 +40,7 @@ use. Each group needs its seam feature.
 | io-std | `feed_stdin` | `stdout`, `stderr`, `take_stdout`, `take_stderr` |
 | process | `on_command`, `on_command_with_stdin`, `script_command` | `invocations` |
 | signal | `raise_ctrl_c` | |
-| rt | `set_parallelism` | |
+| rt | `set_parallelism`; hand the `Sim` to `rt::Runtime` or `threads::Threads` (`new`, `with_seed`) | their `with_sim` |
 
 The setters return `&mut Sim`, so they chain. `Sim::run(core)` runs a
 closure on the world and returns it, for one-line tests:
@@ -163,5 +165,64 @@ write_then_read(&mut Std, temp_dir.join("law").to_str().unwrap());
 
 Simulated time costs nothing, so a test of a retry loop with an hour of
 backoff runs instantly, and a test of a race sweeps dozens of seeds in
-milliseconds. Prefer many small seeded runs over one long one: a failure
-then names the seed that reproduces it.
+milliseconds. Prefer many small seeded runs over one long one, so that a
+failure points at one short run to replay.
+
+## Seeds, and replaying a failure
+
+There are two kinds of seed, and they choose different things:
+
+- **The schedule.** `Threads::with_seed(sim, seed)` and
+  `Runtime::with_seed(sim, seed)` choose which runnable thread or ready
+  task goes next. `new` uses seed 0, and `seed()` reads it back.
+- **Random numbers.** `Sim::with_seed(seed)` (or `set_seed`, or a world
+  file's `seed` block) chooses what `RandomU64` and `FillRandom` return. A
+  schedule seed never changes them.
+
+A deadlock names its schedule seed. `Threads::run` panics with
+
+```text
+seam-test: deadlock: the main thread and 0 other thread(s) are all blocked, and no timer is set (schedule seed 7; replay with `Threads::with_seed(sim, 7)`)
+```
+
+and `Runtime::block_on` with
+
+```text
+seam-test: deadlock: the main future and 0 task(s) are all waiting, and no timer is set (schedule seed 7; replay with `Runtime::with_seed(sim, 7)`)
+```
+
+(`try_run` and `try_block_on` return the `Deadlock` instead, whose message
+is the part before the parenthesis.) An assertion knows nothing of seeds,
+so put the seed in its message, and replay the run with the same one:
+
+```rust
+# #[cfg(all(feature = "test", feature = "rt", feature = "sync"))] {
+use seam::prelude::*;
+use seam::ops::sync::{Load, Share, Update};
+use seam::ops::task::{Join, Spawn};
+use seam::test::Sim;
+use seam::test::threads::sync::Shared;
+use seam::test::threads::{JoinHandle, Threads};
+
+for seed in 0..32 {
+    let count = Threads::with_seed(Sim::new(), seed).run(|mut sim| {
+        let mut cell: Shared<u32> = sim.perform(Share::new(0));
+        let mut other = cell.clone();
+        let bump = Spawn::<_, JoinHandle<()>>::new(move || {
+            other.perform(Update::new(&mut |n: &mut u32| *n += 1));
+        });
+        sim.acquire(bump, |_, thread| {
+            cell.perform(Update::new(&mut |n: &mut u32| *n += 1));
+            thread.perform(Join::new())
+        })
+        .unwrap();
+        cell.inspect(Load::new())
+    });
+    // On failure: "seed 5", and `Threads::with_seed(Sim::new(), 5)`
+    // replays exactly that interleaving.
+    assert_eq!(count, 2, "seed {seed}");
+}
+# }
+```
+
+When a test also draws random numbers, sweep or report both seeds.

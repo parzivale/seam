@@ -213,8 +213,12 @@ annotations needed" (E0282). A part's brackets hold its keys, so name the
 types through an alias, `type StdStore = FileStore<Std, AtomicFile,
 FileView>;` (both from `seam::stdlib::fs`), and write the part
 `StdStore<Get>::new(Std, path)`. A key listed twice is two `Pick` impls for one type, a
-plain "conflicting implementations" error; a missing one is `Pick`'s own
-diagnostic, "the root `Parts<..>` has no part for `fx::Open<WriteOnly>`".
+plain "conflicting implementations" error. A missing one for an
+operation is `Pick`'s own diagnostic, "the root `Parts<..>` has no part
+for `seam::effects::Var`"; for a scope such as `Open`, rustc reports the
+acquisition instead, "`Root<Parts<..>>` cannot provide
+`seam::ops::fs::Open<'a, WriteOnly, _>`", with the note to list the key
+(`effects::Open<M>`) under the part that should serve it.
 
 Why the keys are written out in brackets, rather than looked up from the
 part's type:
@@ -288,7 +292,9 @@ at a time, handing over through a condvar. Every operation on a
 `ThreadSim`, its channels, cells, sockets and thread handles first hands
 control to the scheduler, which picks the next runnable thread from its
 seed. Cores share state only through those operations, so switching at
-each reaches every interleaving that can change what a core observes.
+each can reach any interleaving that can change what a core observes.
+Each seed picks one; a sweep of seeds samples many, it does not enumerate
+them.
 
 A blocking operation polls the world with a waker that marks its thread
 runnable, and leaves the runnable set until woken. When the main closure

@@ -75,7 +75,7 @@ use crate::{Capability, Inspect, Operation, Perform, Query};
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not have the capability to inspect `{Q}` asynchronously",
     label = "missing capability `AsyncInspect<{Q}>`",
-    note = "if `{Self}` is a handler, a sync `Inspect<{Q}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+    note = "if `{Self}` is a handler, a sync `Inspect<{Q}>` also works here, given `impl Capability for {Self} {{}}`",
     note = "if `{Self}` is a root, the part serving this effect does not implement this form"
 )]
 pub trait AsyncInspect<Q: Query> {
@@ -87,7 +87,7 @@ pub trait AsyncInspect<Q: Query> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not have the capability to perform `{O}` asynchronously",
     label = "missing capability `AsyncPerform<{O}>`",
-    note = "if `{Self}` is a handler, a sync `Perform<{O}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+    note = "if `{Self}` is a handler, a sync `Perform<{O}>` also works here, given `impl Capability for {Self} {{}}`",
     note = "if `{Self}` is a root, the part serving this effect does not implement this form (a part that answers a query natively async also needs the delegating `AsyncPerform`)"
 )]
 pub trait AsyncPerform<O: Operation> {
@@ -99,7 +99,7 @@ pub trait AsyncPerform<O: Operation> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not have the capability to inspect `{Q}` from a `Send` future",
     label = "missing capability `SendInspect<{Q}>`",
-    note = "if `{Self}` is a handler, a sync `Inspect<{Q}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+    note = "if `{Self}` is a handler, a sync `Inspect<{Q}>` also works here, given `impl Capability for {Self} {{}}`",
     note = "if `{Self}` is a root, the part serving this effect does not implement this form"
 )]
 pub trait SendInspect<Q: Query> {
@@ -111,7 +111,7 @@ pub trait SendInspect<Q: Query> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not have the capability to perform `{O}` from a `Send` future",
     label = "missing capability `SendPerform<{O}>`",
-    note = "if `{Self}` is a handler, a sync `Perform<{O}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+    note = "if `{Self}` is a handler, a sync `Perform<{O}>` also works here, given `impl Capability for {Self} {{}}`",
     note = "if `{Self}` is a root, the part serving this effect does not implement this form (a part that answers a query natively async also needs the delegating `SendPerform`)"
 )]
 pub trait SendPerform<O: Operation> {

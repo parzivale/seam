@@ -151,7 +151,7 @@ operation (here `Var`, on `root![Std<fx::View>]`), rustc names the missing
 key:
 
 ```text
-error[E0277]: the root `main::Parts<Std>` has no part for `seam::effects::Var`
+error[E0277]: the root `Parts<Std>` has no part for `seam::effects::Var`
    = note: add a part that serves `seam::effects::Var` to the root
 ```
 
@@ -159,12 +159,13 @@ For a scope, it names the acquisition the root cannot provide (here from
 `write_file`, on the same root):
 
 ```text
-error[E0277]: `Root<main::Parts<Std>>` cannot provide `seam::ops::fs::Open<'a, WriteOnly, _>`
+error[E0277]: `Root<Parts<Std>>` cannot provide `seam::ops::fs::Open<'a, WriteOnly, _>`
     = note: add a `Provide<seam::ops::fs::Open<'a, WriteOnly, _>>` bound, or pass a value that implements it
-    = note: if `Root<main::Parts<Std>>` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form
+    = note: if `Root<Parts<Std>>` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form
 ```
 
-Either way it is a missing route, not a refusal: list the key
+With two roots built in one function, rustc qualifies the name
+(`main::Parts<Std>`). Either way it is a missing route, not a refusal: list the key
 (`fx::Var`, `fx::Open<WriteOnly>`) under the part that should serve it.
 The note about a `Provide` bound is for a core's own generic code, not
 for a root.

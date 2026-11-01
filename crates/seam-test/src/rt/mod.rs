@@ -123,6 +123,7 @@ use async_op;
 /// inspect the world afterwards with [`with_sim`](Self::with_sim).
 pub struct Runtime {
     shared: Arc<Shared>,
+    seed: u64,
 }
 
 /// The capability that async code running on a [`Runtime`] performs
@@ -417,7 +418,14 @@ impl Runtime {
                 sim: Mutex::new(sim),
                 exec: Mutex::new(exec),
             }),
+            seed,
         }
+    }
+
+    /// The seed scheduling choices are drawn from: 0 for [`new`](Self::new),
+    /// otherwise the one given to [`with_seed`](Self::with_seed).
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     /// A capability over this runtime's world, for code that sets up tasks
@@ -433,10 +441,16 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// On a [`Deadlock`], and if `main` panics.
+    /// On a [`Deadlock`], and if `main` panics. The deadlock's message
+    /// names the schedule [`seed`](Self::seed), to replay it with
+    /// [`with_seed`](Self::with_seed).
     pub fn block_on<F: Future>(&self, main: impl FnOnce(AsyncSim) -> F) -> F::Output {
-        self.try_block_on(main)
-            .unwrap_or_else(|deadlock| panic!("{deadlock}"))
+        self.try_block_on(main).unwrap_or_else(|deadlock| {
+            panic!(
+                "{deadlock} (schedule seed {seed}; replay with `Runtime::with_seed(sim, {seed})`)",
+                seed = self.seed
+            )
+        })
     }
 
     /// Runs `main` to completion like [`block_on`](Self::block_on), but

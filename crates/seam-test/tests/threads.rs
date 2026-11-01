@@ -167,9 +167,14 @@ fn waiting_forever_is_a_deadlock() {
 }
 
 #[test]
-#[should_panic(expected = "deadlock")]
-fn run_panics_on_a_deadlock() {
-    Threads::new(Sim::new()).run(|mut sim| {
+#[should_panic(
+    expected = "seam-test: deadlock: the main thread and 0 other thread(s) are all blocked, \
+                and no timer is set (schedule seed 7; replay with `Threads::with_seed(sim, 7)`)"
+)]
+fn run_panics_on_a_deadlock_naming_its_seed() {
+    let threads = Threads::with_seed(Sim::new(), 7);
+    assert_eq!(threads.seed(), 7);
+    threads.run(|mut sim| {
         let (_tx, mut rx): (Sender<u8>, Receiver<u8>) = sim.perform(Channel::unbounded());
         let _ = rx.perform(RecvMsg::new());
     });
@@ -482,5 +487,49 @@ fn a_split_stream_between_threads() {
             })
         });
         assert_eq!(reply.unwrap(), b"PING", "seed {seed}");
+    }
+}
+
+/// Sums the jobs on a channel with two worker threads. `worker` builds each
+/// thread's closure, so the core never names a closure type: `F` stays a
+/// type parameter, chosen by the caller.
+fn sum_with_two<C, F, H>(c: &mut C, worker: impl Fn() -> F) -> Result<u64, JoinError>
+where
+    C: Provide<Spawn<F, H>>,
+    H: Perform<Join<u64>>,
+{
+    c.acquire(Spawn::new(worker()), |c, a| {
+        c.acquire(Spawn::new(worker()), |_, b| {
+            Ok(a.perform(Join::new())? + b.perform(Join::new())?)
+        })
+    })
+}
+
+/// A receiver is single-consumer: workers share one through a cell, and
+/// receive inside `Update`, one at a time.
+#[test]
+fn workers_share_a_receiver_through_a_cell() {
+    for seed in 0..16 {
+        let total = Threads::with_seed(Sim::new(), seed).run(|mut sim| {
+            let (mut tx, rx): (Sender<u64>, Receiver<u64>) = sim.perform(Channel::unbounded());
+            let jobs: Shared<Receiver<u64>> = sim.perform(Share::new(rx));
+            for n in 1..=10 {
+                tx.perform(SendMsg(n)).unwrap();
+            }
+            drop(tx);
+            sum_with_two::<_, _, JoinHandle<u64>>(&mut sim, || {
+                let mut jobs = jobs.clone();
+                move || {
+                    let mut sum = 0;
+                    let mut recv = |rx: &mut Receiver<u64>| rx.perform(RecvMsg::new());
+                    while let Ok(n) = jobs.perform(Update::new(&mut recv)) {
+                        sum += n;
+                    }
+                    sum
+                }
+            })
+            .unwrap()
+        });
+        assert_eq!(total, 55, "seed {seed}");
     }
 }

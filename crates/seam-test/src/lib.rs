@@ -68,13 +68,15 @@
 //!
 //! | Group | Arrange | Assert |
 //! |---|---|---|
-//! | time | `advance`, `set_wall_clock` | perform `Now` |
+//! | time | `advance`, `set_wall_clock` | inspect `Now`, `WallClock` |
+//! | random | `with_seed`, `set_seed` | |
 //! | fs | `add_file`, `add_dir` | `file`, `exists` |
-//! | env | `set_var`, `remove_var`, `set_args`, `set_current_dir` | inspect `Var` |
-//! | net | `add_host` | bind and connect sockets |
-//! | io-std | `feed_stdin` | `stdout`, `stderr`, `take_stdout` |
-//! | process | `on_command` | `invocations` |
+//! | env | `set_var`, `remove_var`, `set_args`, `set_current_dir`, `set_temp_dir` | inspect `Var` |
+//! | net | `add_host` | connect to what the core bound |
+//! | io-std | `feed_stdin` | `stdout`, `stderr`, `take_stdout`, `take_stderr` |
+//! | process | `on_command`, `on_command_with_stdin`, `script_command` | `invocations` |
 //! | signal | `raise_ctrl_c` | |
+//! | rt | `set_parallelism`; hand the `Sim` to `rt::Runtime` or `threads::Threads` (`new`, `with_seed`) | their `with_sim` |
 //!
 //! Each row needs its feature. The same setup can be written as a world
 //! file, in KDL, and loaded with `Sim::from_world` or `load_world`;

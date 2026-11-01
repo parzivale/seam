@@ -247,7 +247,7 @@ pub(crate) fn unknown_block(node: &Node, options: &[&str]) -> WorldError {
     ];
     match needs.iter().find(|(name, _, on)| *name == node.name && !on) {
         Some((_, feature, _)) => node.error(format!(
-            "`{}` needs seam-test's `{feature}` feature",
+            "`{}` needs seam-test's `{feature}` feature (`{feature}` on seam)",
             node.name
         )),
         None => unknown(node, "the world", options),

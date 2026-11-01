@@ -15,6 +15,11 @@
   the caller's to get right (a module otherwise valid, shader resources
   matching the program, workgroup sizes) is documented. Shader code `&[]`,
   which examples passed to the simulation, is now refused.
+- `seam-test`: a deadlock on the deterministic runtime or threads names its
+  schedule seed and how to replay it, as the testing guide said it did:
+  `(schedule seed 7; replay with Threads::with_seed(sim, 7))`.
+  `Runtime::seed` and `Threads::seed` give it too. A world file's `seed`
+  without seam-test's `random` feature names seam's feature as well.
 - The compiler's notes for a missing capability no longer mislead on a
   root. A root missing a scope's route said to "add a `Provide<..>`
   bound"; it now also says to list the acquisition's key under the part

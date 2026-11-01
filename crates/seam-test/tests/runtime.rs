@@ -296,6 +296,17 @@ fn deadlocks_are_reported() {
 }
 
 #[test]
+#[should_panic(
+    expected = "seam-test: deadlock: the main future and 0 task(s) are all waiting, \
+                and no timer is set (schedule seed 7; replay with `Runtime::with_seed(sim, 7)`)"
+)]
+fn block_on_panics_on_a_deadlock_naming_its_seed() {
+    let rt = Runtime::with_seed(Sim::new(), 7);
+    assert_eq!(rt.seed(), 7);
+    rt.block_on(|_| std::future::pending::<()>());
+}
+
+#[test]
 fn ctrl_c_wakes_a_waiting_task() {
     let rt = Runtime::new(Sim::new());
     rt.block_on(|mut sim| async move {

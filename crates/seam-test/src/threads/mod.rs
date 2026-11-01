@@ -92,6 +92,7 @@ pub use task::{JoinHandle, ThreadSet};
 /// world afterwards with [`with_sim`](Self::with_sim).
 pub struct Threads {
     shared: Arc<Shared>,
+    seed: u64,
 }
 
 /// The capability a core running under [`Threads`] performs effects
@@ -484,7 +485,14 @@ impl Threads {
                 os_threads: Mutex::new(Vec::new()),
                 signal_waiters: Mutex::new(Vec::new()),
             }),
+            seed,
         }
+    }
+
+    /// The seed scheduling choices are drawn from: 0 for [`new`](Self::new),
+    /// otherwise the one given to [`with_seed`](Self::with_seed).
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     /// Runs `main` on the calling thread as the main simulated thread, with
@@ -496,9 +504,15 @@ impl Threads {
     /// # Panics
     ///
     /// On a [`Deadlock`], if `main` panics, and if called a second time.
+    /// The deadlock's message names the schedule [`seed`](Self::seed), to
+    /// replay it with [`with_seed`](Self::with_seed).
     pub fn run<R>(&self, main: impl FnOnce(ThreadSim) -> R) -> R {
-        self.try_run(main)
-            .unwrap_or_else(|deadlock| panic!("{deadlock}"))
+        self.try_run(main).unwrap_or_else(|deadlock| {
+            panic!(
+                "{deadlock} (schedule seed {seed}; replay with `Threads::with_seed(sim, {seed})`)",
+                seed = self.seed
+            )
+        })
     }
 
     /// Runs `main` like [`run`](Self::run), but returns a [`Deadlock`]

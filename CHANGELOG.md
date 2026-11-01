@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixes
+
+- The compiler's notes for a missing capability no longer mislead on a
+  root. A root missing a scope's route said to "add a `Provide<..>`
+  bound"; it now also says to list the acquisition's key under the part
+  that should serve it. And where the notes suggested `impl Capability`,
+  they say that is for a handler, and that for a root the part serving the
+  effect lacks the form (a natively async query also needing its
+  delegating `AsyncPerform`).
+
 ### Documentation
 
 - The guide to effects of your own says how to give an operation a

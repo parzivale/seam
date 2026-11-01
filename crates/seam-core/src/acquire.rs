@@ -269,7 +269,8 @@ scope_trait! {
     #[diagnostic::on_unimplemented(
         message = "`{Self}` cannot provide `{A}`",
         label = "missing capability `Provide<{A}>`",
-        note = "add a `Provide<{A}>` bound, or pass a value that implements it"
+        note = "add a `Provide<{A}>` bound, or pass a value that implements it",
+        note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     Provide: Perform, perform;
     /// Opens `acquisition` and lends it to `body`, along with `self`. Closes
@@ -283,7 +284,8 @@ scope_trait! {
         message = "`{Self}` cannot provide `{A}` asynchronously",
         label = "missing capability `AsyncProvide<{A}>`",
         note = "add an `AsyncProvide<{A}>` bound, or pass a value that implements it",
-        note = "a sync `Provide<{A}>` also works here if the type opts in to the lifts with `impl seam_core::Capability for {Self} {{}}`"
+        note = "if `{Self}` is a handler, a sync `Provide<{A}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+        note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     AsyncProvide: AsyncPerform, perform_async;
     /// [`acquire`](Provide::acquire), async. A cancelled scope drops the
@@ -297,7 +299,8 @@ scope_trait! {
         message = "`{Self}` cannot provide `{A}` from a `Send` future",
         label = "missing capability `SendProvide<{A}>`",
         note = "add a `SendProvide<{A}>` bound, or pass a value that implements it",
-        note = "a sync `Provide<{A}>` also works here if the type opts in to the lifts with `impl seam_core::Capability for {Self} {{}}`"
+        note = "if `{Self}` is a handler, a sync `Provide<{A}>` also works here once it opts in to the lifts with `impl Capability for {Self} {{}}`",
+        note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     SendProvide: SendPerform;
 }
@@ -309,7 +312,8 @@ scope_trait! {
     #[diagnostic::on_unimplemented(
         message = "`{Self}` cannot lend `{A}`",
         label = "missing capability `Lend<{A}>`",
-        note = "add a `Lend<{A}>` bound, or pass a value that implements it"
+        note = "add a `Lend<{A}>` bound, or pass a value that implements it",
+        note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     Lend: Inspect, inspect;
     /// Opens `acquisition` and lends it to `body`, along with `self`,
@@ -322,7 +326,8 @@ scope_trait! {
     #[diagnostic::on_unimplemented(
         message = "`{Self}` cannot lend `{A}` asynchronously",
         label = "missing capability `AsyncLend<{A}>`",
-        note = "add an `AsyncLend<{A}>` bound, or pass a value that implements it"
+        note = "add an `AsyncLend<{A}>` bound, or pass a value that implements it",
+        note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     AsyncLend: AsyncInspect, inspect_async;
     /// [`lend`](Lend::lend), async.
@@ -334,7 +339,8 @@ scope_trait! {
     #[diagnostic::on_unimplemented(
         message = "`{Self}` cannot lend `{A}` from a `Send` future",
         label = "missing capability `SendLend<{A}>`",
-        note = "add a `SendLend<{A}>` bound, or pass a value that implements it"
+        note = "add a `SendLend<{A}>` bound, or pass a value that implements it",
+        note = "if `{Self}` is a root, list the acquisition's key under the part that should serve it (for `Open` in mode `M`: `effects::Open<M>`); if it is listed, that part does not implement this form"
     )]
     SendLend: SendInspect;
 }

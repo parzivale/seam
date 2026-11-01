@@ -102,7 +102,8 @@ pub trait Inspect<Q: Query> {
     message = "`{Self}` does not have the capability to perform `{O}`",
     label = "missing capability `Perform<{O}>`",
     note = "add a `Perform<{O}>` bound, or pass a value that implements it",
-    note = "a query is also performed through `Inspect<{O}>`, if the type opts in to the lifts with `impl seam_core::Capability for {Self} {{}}`"
+    note = "if `{O}` is a query and `{Self}` is a handler, an `Inspect<{O}>` also performs it once the handler opts in to the lifts with `impl Capability for {Self} {{}}`",
+    note = "if `{Self}` is a root, the part serving this effect does not implement `Perform<{O}>`"
 )]
 pub trait Perform<O: Operation> {
     /// Runs the operation.

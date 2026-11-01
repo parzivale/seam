@@ -55,12 +55,22 @@ seam::future::block_on(heartbeat(&mut sim, 3));
 # }
 ```
 
-In `main`, run it on Tokio:
+In `main`, run it on Tokio's multithreaded runtime with
+`seam::tokio::block_on_multi_thread` (feature `rt-multi-thread`);
+`seam::tokio::block_on` builds a current-thread one:
 
-```rust,ignore
-fn main() {
-    seam::tokio::block_on(heartbeat(&mut seam::tokio::Tokio, 3));
-}
+```rust,no_run
+# #[cfg(all(feature = "tokio", feature = "rt-multi-thread", feature = "time"))] {
+# use core::time::Duration;
+# use seam::prelude::*;
+# use seam::ops::time::Sleep;
+# async fn heartbeat<C: SendPerform<Sleep> + Send>(c: &mut C, beats: u32) {
+#     for _ in 0..beats {
+#         c.perform_send(Sleep(Duration::from_secs(1))).await;
+#     }
+# }
+seam::tokio::block_on_multi_thread(heartbeat(&mut seam::tokio::Tokio, 3));
+# }
 ```
 
 Tokio covers what waits (time, files, the network, stdio, processes,
@@ -87,6 +97,86 @@ Spawning is an acquisition. The scope gets a handle to the task, and
 waits for it if it succeeds or aborts it if not. Tasks are `'static`, so
 each takes its own clone of the capability (`Std`, `Tokio`, `Smol` and
 roots of them are `Copy`; the simulated capabilities are `Clone`).
+
+A server spawns a task per connection with `SpawnWith`: the listener
+accepts the connection straight into a new task, whose body is a
+`TaskBody`, and the handle's scope detaches it so the loop can accept the
+next one. Here it runs on the simulated runtime (below):
+
+```rust
+# #[cfg(all(feature = "test", feature = "rt", feature = "net", feature = "time"))] {
+use core::time::Duration;
+use std::net::SocketAddr;
+use seam::io;
+use seam::prelude::*;
+use seam::ops::io::{Write, read_to_end_send, write_all_send};
+use seam::ops::net::{Accept, TcpBind, TcpConnect};
+use seam::ops::task::{Detach, Spawn, SpawnWith, TaskBody};
+use seam::ops::time::Sleep;
+use seam::test::Sim;
+use seam::test::rt::net::{TcpListener, TcpStream};
+use seam::test::rt::{JoinHandle, Runtime};
+
+/// Greets one connection. The stream is shut down cleanly if it succeeds.
+struct Greet;
+
+impl<S: for<'a> SendPerform<Write<'a>> + Send> TaskBody<S> for Greet {
+    type Output = ();
+    type Error = io::Error;
+
+    async fn run(self, stream: &mut S) -> io::Result<()> {
+        write_all_send(stream, b"hello\n").await
+    }
+}
+
+/// Accepts forever, a task per connection.
+async fn serve<C, L, S, H>(c: &mut C, addr: SocketAddr) -> io::Result<()>
+where
+    C: SendProvide<TcpBind<L>> + Send,
+    L: SendProvide<SpawnWith<Accept<S>, Greet, H>> + Send,
+    H: SendPerform<Detach> + Send,
+{
+    c.acquire_send(TcpBind::new(addr), async |_, listener| loop {
+        let task = SpawnWith::new(Accept::new(), Greet);
+        listener
+            .acquire_send(task, async |_, task| {
+                task.perform_send(Detach).await;
+                io::Result::Ok(())
+            })
+            .await?;
+    })
+    .await
+}
+
+let addr = SocketAddr::from(([127, 0, 0, 1], 80));
+Runtime::new(Sim::new()).block_on(|mut sim| async move {
+    let mut other = sim.clone();
+    let serving = Spawn::<_, JoinHandle<io::Result<()>>>::new(async move {
+        serve::<_, TcpListener, TcpStream, JoinHandle<io::Result<()>>>(&mut other, addr).await
+    });
+    sim.acquire_send(serving, async |sim, server| {
+        sim.perform_send(Sleep(Duration::from_millis(1))).await; // let it bind
+        let reply = sim
+            .acquire_send(TcpConnect::<TcpStream>::new(addr), async |_, s| {
+                let mut reply = Vec::new();
+                read_to_end_send(s, &mut reply).await?;
+                io::Result::Ok(reply)
+            })
+            .await?;
+        assert_eq!(reply, b"hello\n");
+        // The server never returns: detach it rather than wait for it.
+        server.perform_send(Detach).await;
+        io::Result::Ok(())
+    })
+    .await
+    .unwrap();
+});
+# }
+```
+
+[`examples/echo_server.rs`](https://github.com/parzivale/seam/blob/main/crates/seam/examples/echo_server.rs)
+is the complete server, on Tokio, with a task per connection, and tested
+on the simulated runtime across seeds.
 
 ## Testing concurrent async cores
 
@@ -122,7 +212,13 @@ rt.block_on(|mut sim| async move {
 
 - **Waiting.** Reads, accepts, receives and `CtrlC` suspend until another
   task makes them possible. The runtime's own sockets are in
-  `seam::test::rt::net`.
+  `seam::test::rt::net`: name those types (`TcpListener`, `TcpStream`,
+  `UdpSocket`) on the runtime, since the plain `Sim`'s in
+  `seam::test::net` never wait.
+- **Tasks.** A task that panics joins as `JoinError::Panicked`, and one
+  aborted or dropped before it finishes as `JoinError::Cancelled`. Tasks
+  still running when `block_on` returns are dropped, so detach a server
+  that runs forever instead of waiting for it.
 - **Virtual time.** `Sleep` registers a timer. When no task is ready, the
   clock jumps to the earliest deadline.
 - **Seeded scheduling.** `Runtime::with_seed(sim, seed)` picks the next
@@ -132,6 +228,10 @@ rt.block_on(|mut sim| async move {
   and `try_block_on` returns `Deadlock`, instead of hanging.
 - **Between runs.** `rt.with_sim(|sim| ..)` sets the world up before a run
   and inspects it after.
+- **During a run.** `AsyncSim::with_sim(|sim| ..)` reaches the world from
+  inside a run, and `AsyncSim::raise_ctrl_c()` delivers a Ctrl-C and wakes
+  a task waiting for one. Raising it through `with_sim` on the plain `Sim`
+  does not wake that task.
 
 ## Threads
 
@@ -185,16 +285,62 @@ Any operation that waits can be given a deadline with `Timeout`. Its
 outcome is the operation's own, so a receive that times out reports
 `Empty`, a send `Full` with the value handed back, I/O
 `io::ErrorKind::TimedOut`, and a join `JoinError::TimedOut` with the task
-still running:
+still running. An operation that times out had no effect: nothing was
+read, received or sent.
 
-```rust,ignore
-match rx.perform(Timeout::new(Duration::from_secs(1), RecvMsg::new())) {
-    Ok(job) => run(job),
-    Err(RecvError::Empty) => check_for_shutdown(),
-    Err(RecvError::Closed) => return,
+`Timeout` is in `seam::ops::time` (feature `time`), and a core names it in
+its bound, as `S: for<'a> SendPerform<Timeout<Read<'a>>>`:
+
+```rust
+# #[cfg(all(feature = "test", feature = "rt", feature = "net", feature = "time"))] {
+use core::time::Duration;
+use std::net::SocketAddr;
+use seam::io;
+use seam::prelude::*;
+use seam::ops::io::Read;
+use seam::ops::net::{TcpBind, TcpConnect};
+use seam::ops::time::{Now, Timeout};
+use seam::test::Sim;
+use seam::test::rt::Runtime;
+use seam::test::rt::net::{TcpListener, TcpStream};
+
+/// Reads what arrives within `limit`, or `None` if nothing does.
+async fn read_within<S>(s: &mut S, buf: &mut [u8], limit: Duration) -> io::Result<Option<usize>>
+where
+    S: for<'a> SendPerform<Timeout<Read<'a>>> + Send,
+{
+    match s.perform_send(Timeout::new(limit, Read(buf))).await {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Err(e) => Err(e),
+    }
 }
+
+let addr = SocketAddr::from(([127, 0, 0, 1], 80));
+Runtime::new(Sim::new()).block_on(|mut sim| async move {
+    sim.acquire_send(TcpBind::<TcpListener>::new(addr), async |sim, _listener| {
+        sim.acquire_send(TcpConnect::<TcpStream>::new(addr), async |sim, s| {
+            // Nobody writes, so the read gives up after five virtual seconds.
+            assert_eq!(read_within(s, &mut [0; 64], Duration::from_secs(5)).await?, None);
+            assert_eq!(sim.inspect(Now).since_epoch(), Duration::from_secs(5));
+            io::Result::Ok(())
+        })
+        .await
+    })
+    .await
+    .unwrap();
+});
+# }
 ```
+
+A `Timeout` wraps one operation, so helpers built from several, like
+`read_exact` and `write_all`, have no timed form. To bound the whole, time
+each operation against a deadline of your own: read `Now` once, and give
+each operation the time left.
 
 A timeout of zero is a non-blocking attempt: `try_send` and `try_recv` are
 built that way. On the simulated runtime and threads, timeouts run on the
-virtual clock, so a test can check exactly when one fired.
+virtual clock, so a test can check exactly when one fired; on the plain
+`Sim`, one that cannot finish at once expires at once, without moving the
+clock. On Tokio the deadline runs on Tokio's clock, so paused time
+(`test-util`) applies.

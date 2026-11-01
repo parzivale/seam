@@ -32,6 +32,15 @@
 //! # }
 //! ```
 //!
+//! # Choosing a crate
+//!
+//! A library depends only on `seam-core` and bounds on its traits; it never
+//! names `Smol`. The program picks `Std`, `seam_tokio::Tokio` or `Smol` in
+//! `main`. Tests pass a `seam_test::Sim` instead: `Send` cores written for
+//! smol run in it through `seam_core::future::block_on`, and cores that
+//! spawn tasks or wait on each other run on `seam_test::rt`, its
+//! deterministic runtime.
+//!
 //! # In a root
 //!
 //! smol has no environment or randomness, so a program on smol takes those
@@ -71,6 +80,7 @@
 //! | For | Use |
 //! |---|---|
 //! | the environment, arguments, randomness | `seam-std`'s `Std` |
+//! | rand's distributions on seam's randomness | `seam-rand`, over `Std` |
 //! | channels, locks and tasks on any executor, futures-io adapters, `within` | `seam-futures` |
 //! | time zones, UUIDs, platform directories | `seam-jiff`, `seam-uuid`, `seam-dirs`, over `Std` |
 //! | logging | `seam-tracing`'s `Tracing` |
@@ -79,6 +89,8 @@
 //! | SQL | `seam-sqlx`'s `Sqlx`, with its `smol` feature |
 //! | Unix calls | `seam-rustix`'s `Rustix` or `seam-nix`'s `Nix` |
 //! | the GPU | `seam-ash`'s `Ash`, which waits without blocking under any executor |
+//! | tests | `seam-test`'s `Sim`, in place of `Smol` and `Std` |
+//!
 //! # Runtime
 //!
 //! smol needs no runtime object: [`block_on`] runs a future on the current
@@ -93,6 +105,7 @@
 //! a stream's write half is shut down; when it fails, panics or is
 //! cancelled, they are dropped. `Split` lends a stream as two clones of it
 //! (smol's streams are shared handles), so a failed split loses nothing.
+//!
 //! # Features
 //!
 //! | Feature | Gives |

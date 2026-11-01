@@ -16,6 +16,7 @@
 //!     unix.perform(Unmount::new("/mnt/data")).unwrap();
 //! }
 //! ```
+//!
 //! # In a program
 //!
 //! [`Rustix`] is sync: these calls return at once (a mount, at worst, after a
@@ -40,6 +41,10 @@
 //! In tests, `seam_unix::SimUnix` takes its place, with the same keys.
 //!
 //! Through the `seam` crate, this crate is `seam::rustix` (feature `rustix`).
+//!
+//! # Features
+//!
+//! None.
 #![forbid(unsafe_code)]
 
 /// Performs `seam-unix`'s operations with rustix.

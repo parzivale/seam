@@ -57,8 +57,10 @@ The bounds read as:
   name, so the bound covers every lifetime (`for<'a>`). `Inspect` is for
   queries, which change nothing, so it needs only `&self`.
 - `Provide<OpenStdout<O>>`: it may open standard output, as a handle of
-  the handler's type `O`, for the length of a scope. `print` opens it,
-  writes and closes it.
+  the handler's type `O`. `Provide` opens a resource for the length of a
+  closure, a *scope*, and closes it afterwards (see
+  [the resources guide](crate::_docs::guide::resources)).
+  `print` opens standard output, writes, and closes it, which flushes it.
 - `O: for<'a> Perform<Write<'a>>`: that handle can be written to.
 
 `O` is never named by the caller; Rust infers it from the handler.
@@ -86,7 +88,9 @@ has effects of its own, pass a [root](crate::_docs::guide::roots).
 ## Testing it
 
 In a test, pass a `Sim`: a simulated world. Set it up with its methods, run
-the core, and check what it left behind:
+the core, and check what it left behind. `Sim::run(core)` does the same in
+one expression: it calls `core` with the world and hands the world back
+for assertions. Tests go beside the core, in the usual test module:
 
 ```rust
 # #[cfg(all(feature = "test", feature = "env", feature = "io-std"))] {
@@ -105,18 +109,38 @@ the core, and check what it left behind:
 #         .map_or_else(|| "stranger".to_owned(), |u| u.to_string_lossy().into_owned());
 #     print(c, format!("hello, {user}\n").as_bytes())
 # }
-use seam::test::Sim;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seam::test::Sim;
 
-let mut sim = Sim::new();
-sim.set_var("USER", "ada");
-greet(&mut sim).unwrap();
-assert_eq!(sim.stdout(), b"hello, ada\n");
+    #[test]
+    fn greets() {
+        let mut sim = Sim::new();
+        sim.set_var("USER", "ada");
+        greet(&mut sim).unwrap();
+        assert_eq!(sim.stdout(), b"hello, ada\n");
+    }
 
-// Nothing set: the default.
-let sim = Sim::new().run(|sim| greet(sim).unwrap());
-assert_eq!(sim.stdout(), b"hello, stranger\n");
+    #[test]
+    fn greets_a_stranger() {
+        // Nothing set: the default.
+        let sim = Sim::new().run(|sim| greet(sim).unwrap());
+        assert_eq!(sim.stdout(), b"hello, stranger\n");
+    }
+}
+# // The doctest runs the same checks directly.
+# use seam::test::Sim;
+# let mut sim = Sim::new();
+# sim.set_var("USER", "ada");
+# greet(&mut sim).unwrap();
+# assert_eq!(sim.stdout(), b"hello, ada\n");
+# let sim = Sim::new().run(|sim| greet(sim).unwrap());
+# assert_eq!(sim.stdout(), b"hello, stranger\n");
 # }
 ```
+
+`cargo run` greets you; `cargo test` runs the tests on the simulated world.
 
 The same setup can be written as a [world file](crate::_docs::world_files):
 

@@ -2,8 +2,10 @@
 //!
 //! Waiting for a signal is inherently async; use it with
 //! [`SendPerform`](crate::future::SendPerform) or
-//! [`AsyncPerform`](crate::future::AsyncPerform) on a handler such as
-//! `seam-tokio`.
+//! [`AsyncPerform`](crate::future::AsyncPerform) on `seam_tokio::Tokio` or
+//! `seam_smol::Smol` (Unix only). In tests, `seam_test::Sim` performs it
+//! synchronously: it succeeds if a Ctrl-C was raised in the simulation and
+//! fails with `WouldBlock` otherwise.
 
 use crate::io;
 

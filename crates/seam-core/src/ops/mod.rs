@@ -13,9 +13,9 @@
 //! `RemoveDir` (safety), `CopyFile` (speed and permissions) and
 //! `RunCommand` (reading two pipes at once).
 //!
-//! | Module | Feature | Needs std | Primitives | Built on them |
+//! | Module | Feature | Needs std | Primitives and acquisitions | Built on them |
 //! |---|---|---|---|---|
-//! | `time` | `time` | no (`WallClock`: yes) | `Now`, `Sleep`, `WallClock`, `Timeout` | |
+//! | `time` | `time` | no (`WallClock`: yes) | `Now`, `Sleep`, `WallClock` (`Timeout` is not one: it wraps one that waits) | |
 //! | `random` | `random` | no | `FillRandom` | `random_u64` |
 //! | `io` | `io` (or `fs`, `net`, `process`, `io-std`) | no | `Read`, `Write`, `Flush`, `Seek` on handles | `read_exact`, `write_all`, `copy`, `BufReader`, `read_to_end` (alloc) |
 //! | `fs` | `fs` | yes | `Open<'a, M, F>`, `CreateAtomic`, `ReadDir`, `Metadata`, `Stat`, `SetLen`, `CreateDir`, `RemoveDir`, ... | `read_file`, `write_file`, `create_dir_all`, `sweep_atomic` |
@@ -26,6 +26,11 @@
 //! | `signal` | `signal` | no | `CtrlC` | |
 //! | `sync` | `sync` | no | `Channel`, `SendMsg`, `RecvMsg`, `Share`, `Load`, `Update` | `try_send`, `try_recv`, `store` |
 //! | `task` | `rt` | no (`BoxFuture`: alloc) | `Spawn`, `SpawnSet`, `SpawnWith`, `Join`, `YieldNow`, ... | |
+//!
+//! The resources a handler hands out (`Open`, `ReadDir`, `TcpConnect`,
+//! `Accept`, `SpawnChild`, `Spawn`, `SpawnSet`, `SpawnWith`, ...) are
+//! acquisitions, not operations (see [Resources](#resources)); they sit in
+//! the same column because handlers implement them alongside the primitives.
 //!
 //! # Resources
 //!

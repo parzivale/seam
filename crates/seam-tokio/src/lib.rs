@@ -7,10 +7,11 @@
 //! It covers what Tokio is for: time, the filesystem, the network, stdio,
 //! processes, signals, tasks and channels. Operations with nothing to do
 //! with Tokio, the environment (`Var`, `Args`, ...) and randomness, are not
-//! here: take them from `seam-std`'s `Std` in the same root, as
+//! here: take them from `seam_std::Std` in the same root, as
 //! `seam::root![Std<fx::Var, fx::FillRandom>, Tokio<fx::Now, fx::Sleep,
-//! fx::TcpBind>]`. Both are zero-sized, and
-//! so is the root.
+//! fx::TcpBind>]` (`seam::root!` and `seam_core::root!`, used in the
+//! examples here, are the same macro). Both are zero-sized, and so is the
+//! root.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "rt", feature = "time", feature = "net"))] {
@@ -62,6 +63,15 @@
 //! `Tokio` (or a root with it as a part) inside, as inside any
 //! runtime you already have.
 //!
+//! # Choosing a crate
+//!
+//! A library depends only on `seam-core` and bounds on its traits; it never
+//! names `Tokio`. The program picks `Std`, `Tokio` or `seam_smol::Smol` in
+//! `main`. Tests pass a `seam_test::Sim` instead: `Send` cores written for
+//! Tokio run in it through `seam_core::future::block_on`, and cores that
+//! spawn tasks or wait on each other run on `seam_test::rt`, its
+//! deterministic runtime.
+//!
 //! # In a root
 //!
 //! Tokio has no environment or randomness, so a program on Tokio takes
@@ -104,6 +114,7 @@
 //! | For | Use |
 //! |---|---|
 //! | the environment, arguments, randomness | `seam-std`'s `Std` |
+//! | rand's distributions on seam's randomness | `seam-rand`, over `Std` |
 //! | channels, locks and tasks on any executor, futures-io adapters, `within` | `seam-futures` |
 //! | time zones, UUIDs, platform directories | `seam-jiff`, `seam-uuid`, `seam-dirs`, over `Std` |
 //! | logging | `seam-tracing`'s `Tracing` |
@@ -112,6 +123,8 @@
 //! | SQL | `seam-sqlx`'s `Sqlx` |
 //! | Unix calls | `seam-rustix`'s `Rustix` or `seam-nix`'s `Nix` |
 //! | the GPU | `seam-ash`'s `Ash`, which waits without blocking under any executor |
+//! | tests | `seam-test`'s `Sim`, in place of `Tokio` and `Std` |
+//!
 //! # Tasks
 //!
 //! With `rt`, `Tokio` provides `Spawn` (a `task::JoinHandle`) and
@@ -145,9 +158,11 @@
 //!
 //! Names follow Tokio's: `rt`, `rt-multi-thread`, `fs`, `net`, `time`,
 //! `process`, `io-std`, `signal`, `sync`, `io-util`, `test-util`, `full`.
-//! Each turns on the Tokio feature of the same name and the matching seam
-//! operations.
-//! With `test-util`, `Now` follows Tokio's pausable clock.
+//! Each turns on the Tokio feature of the same name; all but `io-util`,
+//! `test-util` and `rt-multi-thread` also turn on the matching seam
+//! operations. `io-util` only turns on Tokio's (the I/O features need it),
+//! and with `test-util`, `Now` follows Tokio's pausable clock.
+//! `rt-multi-thread` adds Tokio's multithreaded runtime to `rt`'s operations.
 #![forbid(unsafe_code)]
 
 /// The Tokio handler's capability.

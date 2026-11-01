@@ -7,13 +7,16 @@
 //! - [`Inspect<Q>`] runs a side-effect-free [`Query`] through `&self`.
 //! - [`Perform<O>`] runs any operation through `&mut self`.
 //!
-//! Anything that can inspect a query can also perform it, so a stronger
-//! capability is accepted wherever a weaker one is required, the way
-//! `&mut T` reborrows as `&T`.
+//! A type that opts in with [`Capability`] (every handler does) and can
+//! inspect a query can also perform it, so a stronger capability is
+//! accepted wherever a weaker one is required, the way `&mut T` reborrows
+//! as `&T`.
 //!
 //! The core of a program is written against these bounds and never touches
-//! the outside world directly. Real implementations (`seam-std`,
-//! `seam-tokio`) or a simulation (`seam-test`) are plugged in at the edge.
+//! the outside world directly. Real implementations (`seam_std::Std`,
+//! `seam_tokio::Tokio`, `seam_smol::Smol`, published as `seam-rs-std`,
+//! `seam-rs-tokio` and `seam-rs-smol`) or a simulation (`seam_test::Sim`,
+//! published as `seam-rs-test`) are plugged in at the edge.
 //!
 //! # A whole program in miniature
 //!
@@ -78,8 +81,8 @@
 //! # Where to go next
 //!
 //! - [`ops`]: ready-made operation types for files, sockets, clocks,
-//!   randomness, the environment, processes, stdio and signals, behind
-//!   feature flags.
+//!   randomness, the environment, processes, stdio, signals, tasks (`rt`),
+//!   and channels and shared cells (`sync`), behind feature flags.
 //! - [`future`]: async capabilities, and [`block_on`](future::block_on).
 //! - [`acquire`]: resources (files, sockets, tasks), which a core can only
 //!   use inside a scope that commits on success and rolls back on error,

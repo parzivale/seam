@@ -55,6 +55,7 @@
 //! assert_eq!(futures::executor::block_on(relay(&mut root)), 7);
 //! # }
 //! ```
+//!
 //! # In a program
 //!
 //! Futures' parts sit beside a handler that has the rest. Here, smol gives

@@ -14,6 +14,7 @@
 //! println!("on {}", unix.inspect(Hostname).unwrap());
 //! unix.perform(Kill { pid: 4242, signal: signals::SIGTERM }).unwrap();
 //! ```
+//!
 //! # In a program
 //!
 //! [`Nix`] is sync: these calls return at once (a mount, at worst, after a
@@ -38,6 +39,10 @@
 //! In tests, `seam_unix::SimUnix` takes its place, with the same keys.
 //!
 //! Through the `seam` crate, this crate is `seam::nix` (feature `nix`).
+//!
+//! # Features
+//!
+//! None.
 #![forbid(unsafe_code)]
 
 /// Performs `seam-unix`'s operations with nix.

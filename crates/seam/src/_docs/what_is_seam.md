@@ -34,6 +34,13 @@ assert!(sim.inspect(seam::ops::time::Now).since_epoch() >= Duration::from_millis
 The same `backoff` runs in production on `seam::stdlib::Std` (real time,
 real randomness) or `seam::tokio::Tokio`, unchanged.
 
+`C` here is a *capability*: any value that can perform operations, such as
+a handler like `Std`, a `Sim`, or a [`Root`](crate::Root). A core is
+generic over one, and its bounds say which operations it needs. A library
+holding a core depends only on `seam-core` (published as `seam-rs-core`),
+or on `seam` with no handler features, and bounds on its traits; only the
+program's `main` picks the handlers.
+
 Three things follow:
 
 - **Testable cores.** A core runs against `seam::test::Sim`, a simulated
@@ -42,7 +49,8 @@ Three things follow:
   deterministic, and concurrency bugs are reproduced from a seed.
 - **Signatures are an audit.** A function's bounds list everything it can
   do. A core bounded on `Open<'a, ReadOnly, F>` cannot write a file, and
-  one with no network bounds cannot reach the network.
+  one with no network bounds cannot reach the network. A root only wires
+  handlers together; the core's bounds are what to read.
 - **Handlers are interchangeable.** The same core runs on std, on Tokio,
   in the simulation, or on a mix of them through a [`Root`](crate::Root).
 

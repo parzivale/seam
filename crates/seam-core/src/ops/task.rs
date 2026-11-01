@@ -66,8 +66,9 @@
 //! # Capabilities inside tasks
 //!
 //! A task is `'static`, so it cannot borrow the capability that spawned it.
-//! Give it its own: the root capabilities of the real handlers are `Clone`,
-//! so a core can bound `C: Clone + Send + 'static` and move a clone in.
+//! Give it its own: the handlers' own capabilities (`Std`, `Tokio`,
+//! `Smol`) are `Clone`, so a core can bound `C: Clone + Send + 'static`
+//! and move a clone in.
 
 use core::fmt;
 use core::future::Future;

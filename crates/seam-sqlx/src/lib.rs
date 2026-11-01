@@ -42,8 +42,9 @@
 //!
 //! Queries are runtime SQL with `?` placeholders (`$1` on Postgres). Pass
 //! every value as a parameter, never formatted into the SQL: this crate
-//! hands the SQL to sqlx as trusted (`AssertSqlSafe`). sqlx's `query!` macros check SQL against a live database at compile
-//! time, which a seam core cannot route; use them in the edge if wanted.
+//! hands the SQL to sqlx as trusted (`AssertSqlSafe`). sqlx's `query!`
+//! macros check SQL against a live database at compile time, which a seam
+//! core cannot route; use them in the edge if wanted.
 //!
 //! # Typed rows
 //!

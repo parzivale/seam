@@ -77,6 +77,7 @@
 //!     std::path::Path::new("/home/ada/Library/Application Support/org.Example-Corp.Frobnicator"),
 //! );
 //! ```
+//!
 //! # In a program
 //!
 //! ```no_run
@@ -92,6 +93,10 @@
 //! ```
 //!
 //! Through the `seam` crate, this crate is `seam::dirs` (feature `dirs`).
+//!
+//! # Features
+//!
+//! None.
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;

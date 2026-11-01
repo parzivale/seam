@@ -8,8 +8,10 @@
 //! on Tokio's multithreaded runtime, and detaches it. Each connection's
 //! stream is used inside a scope, so it is shut down cleanly when the echo
 //! succeeds. The per-connection logic is an async
-//! core with `Send` bounds, and the same function is tested against the
-//! in-memory network in `seam::test`, with no sockets and no runtime.
+//! core with `Send` bounds. The tests run it against the in-memory network
+//! in `seam::test`, with no sockets: the connection handler on the plain
+//! `Sim`, with no runtime, and the whole server, accept loop and tasks
+//! included, on the deterministic runtime across seeds.
 //!
 //! `main` builds a root of two handlers: Tokio for the network and stdio,
 //! and std for the command-line arguments, which have nothing to do with

@@ -24,6 +24,14 @@
   a program's world and routes each operation to the part that answers it.
   The docs had called a root a grant restricting a core; what a core can
   do is what its bounds name.
+- The async guide uses `block_on_multi_thread` for multithreaded runtimes
+  (it had `block_on`, which is current-thread), and gains an accept loop
+  with `SpawnWith`, a timed read in a `Send` bound, and the runtime's
+  sockets, end of run and `AsyncSim` helpers. "Capability" is defined
+  where it is first used, getting started says where tests go and how to
+  run them, core's front page states when the lift applies, and the
+  handler crates say how to choose between them and what their features
+  do.
 
 ## 0.8.0
 

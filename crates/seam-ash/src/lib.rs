@@ -180,6 +180,35 @@
 //! the limit; [`SimGpu`], reading them as it runs, refuses counts past
 //! it.
 //!
+//! What else the device decides is checked too, `SimGpu` deciding as the
+//! least device does ([`Limits::MINIMUM`], and the formats every device
+//! filters):
+//!
+//! - **Bindings, when a program is made**: counted by kind, an array's
+//!   every element, against [`Limits::stage_descriptors`],
+//!   [`Limits::set_descriptors`] and [`Limits::bindings_per_stage`]
+//!   (each stage of a program sees all its bindings).
+//! - **What is bound, each time it runs**: a uniform or storage buffer
+//!   is at most [`Limits::uniform_buffer_range`] or
+//!   [`Limits::storage_buffer_range`] bytes (a program is given the whole
+//!   buffer); an image sampled with a sampler that filters with
+//!   [`Filter::Linear`] is of a format (and, for an imported dmabuf, a
+//!   modifier) the device filters linearly. For a [`Bind::Texture`] the
+//!   sampler is the one a [`Shader`] samples it with, or, for unchecked
+//!   code, which does not say, any [`Bind::Sampler`] bound with it.
+//! - **Draws**: vertex and index buffers are bound within them. A direct,
+//!   non-indexed draw's vertices are within its vertex buffers; those
+//!   reached through indices or an indirect command are not checked on
+//!   the CPU, so `Ash` turns on `robustBufferAccess` (it opens only a
+//!   device that has it): a vertex past a buffer's end reads as zeros or
+//!   bytes of the buffer, not undefined behaviour. It costs some GPU
+//!   speed on some devices, and is why it is on. [`SimGpu`]'s emulators
+//!   read vertices the same way ([`Run::vertex`]). The GPU reads an
+//!   indirect command's first instance too, which a device without
+//!   `drawIndirectFirstInstance` does not define unless it is 0: there
+//!   ([`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`]) indirect draws fail
+//!   with [`GpuError::Unsupported`].
+//!
 //! # Drawing
 //!
 //! A draw program's [`DrawPipeline`] says what it draws and how: up to
@@ -572,6 +601,13 @@ flags! {
         /// [`Spirv::new_unchecked`] that declares it runs only where this
         /// is.
         MEMORY_MODEL = 8;
+        /// Indirect draws ([`Draw::indirect`]), whose commands each give a
+        /// first instance (Vulkan's `drawIndirectFirstInstance`). The GPU
+        /// reads it, past any check seam could make, and a device without
+        /// this feature does not define a draw whose first instance is not
+        /// 0: so there every indirect draw fails with
+        /// [`GpuError::Unsupported`].
+        DRAW_INDIRECT_FIRST_INSTANCE = 9;
     }
 
     /// What a device's subgroups (waves, warps) can do across their
@@ -1834,7 +1870,11 @@ impl<'a> Draw<'a> {
     }
 
     /// Draws what the command at `offset` of `buffer` says: see
-    /// [`Indirect`].
+    /// [`Indirect`]. The GPU reads the command: on `Ash`, only on a device
+    /// with [`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`] (else
+    /// [`GpuError::Unsupported`]), and the vertices its indices or counts
+    /// reach past a vertex buffer read as zeros or bytes of the buffer
+    /// (see [What is checked](crate#what-is-checked)).
     #[must_use]
     pub const fn indirect(self, buffer: Buffer, offset: u64) -> Self {
         self.indirect_many(buffer, offset, 1, 0)
@@ -2087,15 +2127,22 @@ pub struct GpuInfo {
     pub limits: Limits,
 }
 
-/// How far a device goes: sizes it handles. A [`Dispatch`]'s workgroups
-/// are checked against [`workgroups`](Self::workgroups), and a program's
-/// workgroup size against [`workgroup_size`](Self::workgroup_size) and
-/// [`workgroup_invocations`](Self::workgroup_invocations) (and a
+/// How far a device goes: sizes it handles. Both handlers check what
+/// depends on these, [`SimGpu`] against its own, [`Limits::MINIMUM`]: a
+/// [`Dispatch`]'s workgroups against [`workgroups`](Self::workgroups); a
+/// program's workgroup size against [`workgroup_size`](Self::workgroup_size)
+/// and [`workgroup_invocations`](Self::workgroup_invocations) (and a
 /// [`Shader`]'s workgroup memory against
-/// [`workgroup_memory`](Self::workgroup_memory)), by [`SimGpu`] too,
-/// against its own. The rest is not checked by this crate: going further
-/// is undefined behaviour in Vulkan, which the validation layer reports,
-/// so it is the caller's to avoid.
+/// [`workgroup_memory`](Self::workgroup_memory)); a program's bindings,
+/// counted by kind, against [`stage_descriptors`](Self::stage_descriptors),
+/// [`set_descriptors`](Self::set_descriptors) and
+/// [`bindings_per_stage`](Self::bindings_per_stage), when it is made; and
+/// each buffer bound to a program against
+/// [`uniform_buffer_range`](Self::uniform_buffer_range) or
+/// [`storage_buffer_range`](Self::storage_buffer_range), when it runs.
+/// What fails is [`GpuError::Invalid`]. An image's size, layers and
+/// samples `Ash` checks against what the device makes of its format
+/// ([`GpuError::Unsupported`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// The largest workgroup, each way.
@@ -2119,13 +2166,26 @@ pub struct Limits {
     pub image_cube: u32,
     /// The most layers in an image.
     pub layers: u32,
-    /// The most bytes a storage binding reaches.
+    /// The largest buffer bound as a storage buffer, in bytes
+    /// (`maxStorageBufferRange`). A program is given the whole of each
+    /// buffer bound to it, so a larger one fails when it is bound.
     pub storage_buffer_range: u32,
-    /// The most bytes a uniform binding reaches.
+    /// The largest buffer bound as a uniform buffer, in bytes
+    /// (`maxUniformBufferRange`). A program is given the whole of each
+    /// buffer bound to it, so a larger one fails when it is bound.
     pub uniform_buffer_range: u32,
-    /// The most resources one stage of a program binds, every element of
-    /// an array counted.
+    /// The most resources one stage of a program sees, every element of
+    /// an array counted, and a draw program's colour targets with them
+    /// (`maxPerStageResources`). Each stage of a program sees all its
+    /// bindings.
     pub bindings_per_stage: u32,
+    /// The most bindings of each kind one stage of a program sees
+    /// (`maxPerStageDescriptor*`). Each stage of a program sees all its
+    /// bindings, so these bound a program's.
+    pub stage_descriptors: DescriptorLimits,
+    /// The most bindings of each kind in a program's descriptor set (it
+    /// has one: `maxDescriptorSet*`).
+    pub set_descriptors: DescriptorLimits,
     /// The most samples per pixel of a colour target.
     pub samples: u32,
     /// How many invocations a subgroup has.
@@ -2134,9 +2194,30 @@ pub struct Limits {
     pub subgroup_ops: SubgroupOps,
 }
 
+/// How many bindings of each kind a program may have, every element of
+/// an array counted: [`Limits::stage_descriptors`] and
+/// [`Limits::set_descriptors`]. A [`BindingKind::SampledImage`] counts
+/// as a sampler and a sampled image both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DescriptorLimits {
+    /// Samplers: [`BindingKind::Sampler`]s and
+    /// [`BindingKind::SampledImage`]s.
+    pub samplers: u32,
+    /// [`BindingKind::UniformBuffer`]s.
+    pub uniform_buffers: u32,
+    /// [`BindingKind::StorageBuffer`]s.
+    pub storage_buffers: u32,
+    /// Sampled images: [`BindingKind::Texture`]s and
+    /// [`BindingKind::SampledImage`]s.
+    pub sampled_images: u32,
+    /// [`BindingKind::StorageImage`]s.
+    pub storage_images: u32,
+}
+
 impl Limits {
-    /// What every Vulkan 1.3 device reaches: a program within these runs
-    /// anywhere. What [`SimGpu`] reports.
+    /// What every Vulkan 1.3 device reaches (the specification's required
+    /// limits): a program within these runs anywhere. What [`SimGpu`]
+    /// reports, and checks against.
     pub const MINIMUM: Self = Self {
         workgroup_size: [128, 128, 64],
         workgroup_invocations: 128,
@@ -2150,6 +2231,20 @@ impl Limits {
         storage_buffer_range: 1 << 27,
         uniform_buffer_range: 16384,
         bindings_per_stage: 128,
+        stage_descriptors: DescriptorLimits {
+            samplers: 16,
+            uniform_buffers: 12,
+            storage_buffers: 4,
+            sampled_images: 16,
+            storage_images: 4,
+        },
+        set_descriptors: DescriptorLimits {
+            samplers: 96,
+            uniform_buffers: 72,
+            storage_buffers: 24,
+            sampled_images: 96,
+            storage_images: 24,
+        },
         samples: 4,
         subgroup_size: 1,
         subgroup_ops: SubgroupOps::BASIC,
@@ -2465,6 +2560,9 @@ pub(crate) enum ResInfo {
         constants: Vec<Constant>,
         /// What a checked shader reads each binding element as.
         needs: Vec<validate::Need>,
+        /// The texture and sampler elements (by slot) the program may
+        /// sample the one with the other.
+        filtered: Vec<(usize, usize)>,
         /// For a draw program.
         draw: Option<DrawInfo>,
     },

@@ -52,12 +52,12 @@ impl<'a> Spirv<'a> {
     /// - the module is valid SPIR-V for Vulkan 1.3 (what
     ///   `spirv-val --target-env vulkan1.3` accepts), and needs only
     ///   capabilities, extensions and features the device has and `Ash`
-    ///   enables (`Ash` enables image cube arrays, the Vulkan memory model
-    ///   and buffer device addresses where the device has them, which
+    ///   enables (`Ash` enables `robustBufferAccess` on every device, and
+    ///   image cube arrays, the Vulkan memory model and buffer device
+    ///   addresses where the device has them, which
     ///   [`GpuFeatures`](crate::GpuFeatures)' `CUBE_ARRAY`, `MEMORY_MODEL`
-    ///   and `ADDRESSES` report, and no
-    ///   other optional feature: not `fragmentStoresAndAtomics`, not
-    ///   `shaderFloat64`, not `robustBufferAccess`);
+    ///   and `ADDRESSES` report, and no other optional feature a shader
+    ///   uses: not `fragmentStoresAndAtomics`, not `shaderFloat64`);
     /// - the resources it declares match the program: each is in set 0, at
     ///   a binding [`CreateProgram::bindings`](crate::CreateProgram) declares,
     ///   of that [`BindingKind`](crate::BindingKind) and no longer an array
@@ -68,7 +68,10 @@ impl<'a> Spirv<'a> {
     ///   dimensions, arrays, sample counts, formats; buffers at least as
     ///   large as the blocks it reads);
     /// - it reads and writes only within its resources (Vulkan does not
-    ///   bound a shader's accesses, and `Ash` turns no robustness on);
+    ///   bound a shader's accesses in general: the `robustBufferAccess`
+    ///   `Ash` turns on, for vertex buffers, bounds those to bound uniform
+    ///   and storage buffers too, but not to images, nor through buffer
+    ///   addresses, and seam does not lean on it);
     /// - its workgroup size is within the device's
     ///   [`Limits::workgroup_size`](crate::Limits) and
     ///   [`Limits::workgroup_invocations`](crate::Limits), where it is one
@@ -232,10 +235,12 @@ fn validator() -> naga::valid::Validator {
 }
 
 /// What a checked stage gives the rest of the checks: the words to give
-/// the driver, and its inputs and outputs by location.
+/// the driver, its inputs and outputs by location, and the textures it
+/// samples with each sampler, by binding.
 #[cfg(feature = "naga")]
 pub(crate) struct Prepared {
     pub words: Vec<u32>,
+    pub sampled: Vec<(u32, u32)>,
     pub inputs: Vec<(u32, naga::TypeInner)>,
     pub outputs: Vec<(u32, naga::TypeInner)>,
 }
@@ -730,8 +735,20 @@ pub(crate) fn prepare(
     let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
         .map_err(|e| fail(format!("naga cannot write it as SPIR-V: {}", chain(&e))))?;
     needs_only_core(&words).map_err(fail)?;
+    // Which texture it samples with which sampler: a linear sampler's
+    // texture must filter linearly, checked when it runs.
+    let binding = |h: naga::Handle<naga::GlobalVariable>| {
+        module.global_variables[h].binding.map(|b| b.binding)
+    };
+    let sampled = info
+        .get_entry_point(0)
+        .sampling_set
+        .iter()
+        .filter_map(|k| Some((binding(k.image)?, binding(k.sampler)?)))
+        .collect();
     Ok(Prepared {
         words,
+        sampled,
         inputs,
         outputs,
     })

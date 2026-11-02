@@ -691,3 +691,451 @@ fn query_mistakes_fail_the_same_way_on_both() {
     assert_eq!(query_mistakes(&mut gpu), sim);
     clean(&gpu);
 }
+
+/// A texture sampled with a sampler, and an integer texture only loaded.
+const SAMPLES: &str = "
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var ints: texture_2d<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() {
+    out[0] = textureSampleLevel(tex, smp, vec2<f32>(0.5), 0.0)
+        + vec4<f32>(textureLoad(ints, vec2<i32>(0), 0));
+}";
+
+/// Runs SAMPLES (or `spirv`) with `tex` of `format`, sampled by `filter`:
+/// what each of a few dispatches gave.
+fn sampling<G>(
+    gpu: &mut G,
+    spirv: Spirv<'_>,
+    format: Format,
+    filter: Filter,
+) -> Result<(), GpuError>
+where
+    G: Provide<CreateImage>
+        + Provide<CreateBuffer>
+        + Provide<CreateSampler>
+        + for<'a> Provide<CreateProgram<'a>>
+        + for<'a> Perform<Dispatch<'a>>
+        + Perform<Finish>,
+{
+    let kinds = [
+        BindingKind::Texture,
+        BindingKind::Sampler,
+        BindingKind::Texture,
+        BindingKind::StorageBuffer,
+    ];
+    let program = CreateProgram::compute("samples", spirv, "main", &kinds);
+    gpu.acquire(program, |gpu, p| {
+        let tex = CreateImage::new(4, 4, format, ImageUsage::SAMPLED);
+        gpu.acquire(tex, |gpu, tex| {
+            let ints = CreateImage::new(4, 4, Format::R32Uint, ImageUsage::SAMPLED);
+            gpu.acquire(ints, |gpu, ints| {
+                gpu.acquire(CreateSampler::new(filter), |gpu, smp| {
+                    gpu.acquire(CreateBuffer::new(16, BufferUsage::STORAGE), |gpu, out| {
+                        let binds = [
+                            Bind::Texture(*tex),
+                            Bind::Sampler(*smp),
+                            Bind::Texture(*ints),
+                            Bind::Storage(*out),
+                        ];
+                        gpu.perform(Dispatch::new(*p, &binds, [1, 1, 1]))?;
+                        gpu.perform(Finish)
+                    })
+                })
+            })
+        })
+    })
+}
+
+/// A program declaring a combined image sampler and using nothing: an
+/// image of `format` bound to it with a sampler filtering by `filter`.
+fn combined<G>(
+    gpu: &mut G,
+    spirv: Spirv<'_>,
+    format: Format,
+    filter: Filter,
+) -> Result<(), GpuError>
+where
+    G: Provide<CreateImage>
+        + Provide<CreateSampler>
+        + for<'a> Provide<CreateProgram<'a>>
+        + for<'a> Perform<Dispatch<'a>>
+        + Perform<Finish>,
+{
+    let kinds = [BindingKind::SampledImage];
+    let program = CreateProgram::compute("nothing", spirv, "main", &kinds);
+    gpu.acquire(program, |gpu, p| {
+        let img = CreateImage::new(4, 4, format, ImageUsage::SAMPLED);
+        gpu.acquire(img, |gpu, img| {
+            gpu.acquire(CreateSampler::new(filter), |gpu, smp| {
+                gpu.perform(Dispatch::new(*p, &[Bind::Sampled(*img, *smp)], [1, 1, 1]))?;
+                gpu.perform(Finish)
+            })
+        })
+    })
+}
+
+const NOTHING: &str = "@compute @workgroup_size(1) fn main() {}";
+
+fn refuses_filtering(r: Result<(), GpuError>) {
+    match r {
+        Err(GpuError::Invalid(why)) if why.contains("does not filter linearly") => {}
+        other => panic!("not refused for its filter: {other:?}"),
+    }
+}
+
+#[test]
+fn linear_samplers_read_only_formats_that_filter() {
+    let shader = wgsl(SAMPLES);
+    let words = raw(SAMPLES);
+    // SAFETY: naga validated SAMPLES; its resources are the program's, of
+    // their kinds, and the 16-byte buffer is the block it writes.
+    #[allow(unsafe_code)]
+    let unchecked = unsafe { Spirv::new_unchecked(&words) };
+    let nothing = raw(NOTHING);
+    // SAFETY: naga validated NOTHING, which reads no resources.
+    #[allow(unsafe_code)]
+    let nothing = unsafe { Spirv::new_unchecked(&nothing) };
+    let check = |gpu: &mut dyn FnMut(Spirv<'_>, Format, Filter) -> Result<(), GpuError>,
+                 sim: bool| {
+        // naga says which texture is sampled: the integer one is only
+        // loaded, so it may be bound beside a linear sampler.
+        gpu(shader.spirv(), Format::Rgba8Unorm, Filter::Linear).unwrap();
+        gpu(shader.spirv(), Format::R32Float, Filter::Nearest).unwrap();
+        // 32-bit floats are not filtered by every device: the simulation
+        // refuses them, as the least device does.
+        let r32 = gpu(shader.spirv(), Format::R32Float, Filter::Linear);
+        if sim || r32.is_err() {
+            refuses_filtering(r32);
+        }
+        // Unchecked code does not say: any texture may be sampled by any
+        // sampler, and integers filter nowhere.
+        refuses_filtering(gpu(unchecked, Format::Rgba8Unorm, Filter::Linear));
+        gpu(unchecked, Format::Rgba8Unorm, Filter::Nearest).unwrap();
+    };
+    let mut sim = SimGpu::new();
+    check(&mut |s, f, l| sampling(&mut sim, s, f, l), true);
+    refuses_filtering(combined(&mut sim, nothing, Format::R32Uint, Filter::Linear));
+    combined(&mut sim, nothing, Format::R32Uint, Filter::Nearest).unwrap();
+    combined(&mut sim, nothing, Format::Rgba8Unorm, Filter::Linear).unwrap();
+    let Some(mut gpu) = gpu() else { return };
+    check(&mut |s, f, l| sampling(&mut gpu, s, f, l), false);
+    refuses_filtering(combined(&mut gpu, nothing, Format::R32Uint, Filter::Linear));
+    combined(&mut gpu, nothing, Format::R32Uint, Filter::Nearest).unwrap();
+    combined(&mut gpu, nothing, Format::Rgba8Unorm, Filter::Linear).unwrap();
+    clean(&gpu);
+}
+
+/// Binds a `size`-byte buffer as a uniform (or storage) buffer.
+fn bind_buffer<G>(gpu: &mut G, spirv: Spirv<'_>, uniform: bool, size: u64) -> Result<(), GpuError>
+where
+    G: Provide<CreateBuffer> + for<'a> Provide<CreateProgram<'a>> + for<'a> Perform<Dispatch<'a>>,
+{
+    let (kind, usage) = if uniform {
+        (BindingKind::UniformBuffer, BufferUsage::UNIFORM)
+    } else {
+        (BindingKind::StorageBuffer, BufferUsage::STORAGE)
+    };
+    let kinds = [kind];
+    let program = CreateProgram::compute("nothing", spirv, "main", &kinds);
+    gpu.acquire(program, |gpu, p| {
+        gpu.acquire(CreateBuffer::new(size, usage), |gpu, b| {
+            let bind = if uniform {
+                Bind::Uniform(*b)
+            } else {
+                Bind::Storage(*b)
+            };
+            gpu.perform(Dispatch::new(*p, &[bind], [1, 1, 1]))
+        })
+    })
+}
+
+fn refuses_range(r: Result<(), GpuError>) {
+    match r {
+        Err(GpuError::Invalid(why)) if why.contains("_buffer_range") => {}
+        other => panic!("not refused for its size: {other:?}"),
+    }
+}
+
+#[test]
+fn bound_buffers_are_within_the_device_ranges() {
+    let nothing = raw(NOTHING);
+    // SAFETY: naga validated NOTHING, which reads no resources.
+    #[allow(unsafe_code)]
+    let nothing = unsafe { Spirv::new_unchecked(&nothing) };
+    let mut sim = SimGpu::new();
+    let min = Limits::MINIMUM;
+    bind_buffer(&mut sim, nothing, true, u64::from(min.uniform_buffer_range)).unwrap();
+    refuses_range(bind_buffer(
+        &mut sim,
+        nothing,
+        true,
+        u64::from(min.uniform_buffer_range) + 4,
+    ));
+    bind_buffer(&mut sim, nothing, false, 1 << 20).unwrap();
+    refuses_range(bind_buffer(
+        &mut sim,
+        nothing,
+        false,
+        u64::from(min.storage_buffer_range) + 4,
+    ));
+    let Some(mut gpu) = gpu() else { return };
+    let l = gpu.inspect(DeviceInfo).limits;
+    assert!(l.uniform_buffer_range >= min.uniform_buffer_range, "{l:?}");
+    assert!(l.storage_buffer_range >= min.storage_buffer_range, "{l:?}");
+    bind_buffer(&mut gpu, nothing, true, u64::from(min.uniform_buffer_range)).unwrap();
+    // Only where a buffer past the range is small enough to make here.
+    if l.uniform_buffer_range <= 1 << 28 {
+        refuses_range(bind_buffer(
+            &mut gpu,
+            nothing,
+            true,
+            u64::from(l.uniform_buffer_range) + 4,
+        ));
+    }
+    if l.storage_buffer_range <= 1 << 28 {
+        refuses_range(bind_buffer(
+            &mut gpu,
+            nothing,
+            false,
+            u64::from(l.storage_buffer_range) + 4,
+        ));
+    }
+    clean(&gpu);
+}
+
+/// Makes a program of `kinds`, `counts` elements each.
+fn declare<G>(
+    gpu: &mut G,
+    spirv: Spirv<'_>,
+    kinds: &[BindingKind],
+    counts: &[u32],
+) -> Result<(), GpuError>
+where
+    G: for<'a> Provide<CreateProgram<'a>>,
+{
+    let program = CreateProgram::compute("bindings", spirv, "main", kinds).counts(counts);
+    gpu.acquire(program, |_, _| Ok(()))
+}
+
+fn refuses_count(r: Result<(), GpuError>, what: &str) {
+    match r {
+        Err(GpuError::Invalid(why)) if why.contains(what) => {}
+        other => panic!("not refused for its {what}: {other:?}"),
+    }
+}
+
+#[test]
+fn programs_bind_no_more_than_a_stage_sees() {
+    let nothing = raw(NOTHING);
+    // SAFETY: naga validated NOTHING, which reads no resources: the
+    // program's bindings are declared, never read.
+    #[allow(unsafe_code)]
+    let nothing = unsafe { Spirv::new_unchecked(&nothing) };
+    use BindingKind as K;
+    let mut sim = SimGpu::new();
+    let stage = Limits::MINIMUM.stage_descriptors;
+    declare(
+        &mut sim,
+        nothing,
+        &[K::StorageBuffer],
+        &[stage.storage_buffers],
+    )
+    .unwrap();
+    refuses_count(
+        declare(
+            &mut sim,
+            nothing,
+            &[K::StorageBuffer],
+            &[stage.storage_buffers + 1],
+        ),
+        "stage_descriptors.storage_buffers",
+    );
+    // A combined image sampler is a sampler and a sampled image.
+    refuses_count(
+        declare(&mut sim, nothing, &[K::SampledImage, K::Sampler], &[9, 8]),
+        "stage_descriptors.samplers",
+    );
+    refuses_count(
+        declare(&mut sim, nothing, &[K::SampledImage, K::Texture], &[9, 8]),
+        "stage_descriptors.sampled_images",
+    );
+    declare(&mut sim, nothing, &[K::SampledImage, K::Texture], &[8, 8]).unwrap();
+    refuses_count(
+        declare(
+            &mut sim,
+            nothing,
+            &[K::UniformBuffer, K::UniformBuffer],
+            &[6, 7],
+        ),
+        "stage_descriptors.uniform_buffers",
+    );
+    refuses_count(
+        declare(&mut sim, nothing, &[K::StorageImage], &[5]),
+        "stage_descriptors.storage_images",
+    );
+    let Some(mut gpu) = gpu() else { return };
+    let l = gpu.inspect(DeviceInfo).limits;
+    assert!(
+        l.stage_descriptors.storage_buffers >= stage.storage_buffers,
+        "{l:?}"
+    );
+    assert!(
+        l.set_descriptors.samplers >= Limits::MINIMUM.set_descriptors.samplers,
+        "{l:?}"
+    );
+    declare(
+        &mut gpu,
+        nothing,
+        &[K::StorageBuffer],
+        &[stage.storage_buffers],
+    )
+    .unwrap();
+    let most = l
+        .stage_descriptors
+        .storage_buffers
+        .min(l.set_descriptors.storage_buffers);
+    if most < u32::MAX {
+        let r = declare(&mut gpu, nothing, &[K::StorageBuffer], &[most + 1]);
+        refuses_count(r, "storage buffers");
+    }
+    clean(&gpu);
+}
+
+/// A point at each vertex's position.
+const POINTS: &str = "
+@vertex fn vs(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(p, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+";
+
+/// Draws by indices 0, 1 and 1000 from three vertices, then binds a
+/// vertex and an index buffer at their ends: what the two of those gave.
+fn past_the_vertices<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<Vec<String>, GpuError>
+where
+    G: Provide<CreateImage>
+        + Provide<CreateBuffer>
+        + for<'a> Provide<CreateProgram<'a>>
+        + for<'a> Perform<Upload<'a>>
+        + for<'a> Perform<Draw<'a>>
+        + Perform<Finish>,
+{
+    let attrs = [VertexAttr::new(0, 0, AttrFormat::F32x2)];
+    let pipeline = DrawPipeline::new(spirv, "vs", spirv, "fs", Format::Rgba8Unorm)
+        .vertex_buffer(0, VertexLayout::new(8, &attrs));
+    let program = CreateProgram::draw("points", ProgramKind::Draw(pipeline), &[]);
+    let target = CreateImage::new(4, 4, Format::Rgba8Unorm, ImageUsage::TARGET);
+    gpu.acquire(program, |gpu, p| {
+        gpu.acquire(target, |gpu, t| {
+            gpu.acquire(CreateBuffer::new(24, BufferUsage::VERTEX), |gpu, v| {
+                gpu.acquire(CreateBuffer::new(8, BufferUsage::INDEX), |gpu, i| {
+                    gpu.perform(Upload::new(*v, &f32_bytes(&[0.5; 6])))?;
+                    gpu.perform(Upload::new(*i, &u32_bytes(&[0, 1])))?;
+                    let indices: Vec<u8> = [0u16, 1, 1000, 0]
+                        .iter()
+                        .flat_map(|i| i.to_le_bytes())
+                        .collect();
+                    gpu.perform(Upload::new(*i, &indices))?;
+                    let draw = Draw::new(*p, *t, 3)
+                        .clear([0.0; 4])
+                        .vertices(*v)
+                        .indexed(*i, IndexFormat::U16);
+                    gpu.perform(draw)?;
+                    gpu.perform(Finish)?;
+                    let at_end = gpu.perform(draw.vertex_buffer(0, *v, 24));
+                    let mut index_at_end = draw;
+                    index_at_end.index = Some(IndexBuffer {
+                        buffer: *i,
+                        offset: 8,
+                        format: IndexFormat::U16,
+                    });
+                    let index_at_end = gpu.perform(index_at_end);
+                    Ok([at_end, index_at_end]
+                        .into_iter()
+                        .map(|r| r.unwrap_err().to_string())
+                        .collect())
+                })
+            })
+        })
+    })
+}
+
+#[test]
+fn vertices_past_their_buffers_are_defined() {
+    let shader = wgsl(POINTS);
+    let mut sim = SimGpu::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&seen);
+    sim.emulate("points", move |run| {
+        for i in run.indices().unwrap() {
+            kept.lock().unwrap().push(run.vertex(0, i).unwrap());
+        }
+    });
+    let errors = past_the_vertices(&mut sim, shader.spirv()).unwrap();
+    assert_eq!(errors.len(), 2);
+    for e in &errors {
+        assert!(e.contains("bind it within"), "{e}");
+    }
+    let half = f32_bytes(&[0.5, 0.5]);
+    // Vertex 1000 is past the buffer: zeros, as robust access may give.
+    assert_eq!(*seen.lock().unwrap(), [half.clone(), half, vec![0; 8]]);
+    let Some(mut gpu) = gpu() else { return };
+    // With robustBufferAccess on, index 1000 is defined; the validation
+    // layer agrees.
+    assert_eq!(past_the_vertices(&mut gpu, shader.spirv()).unwrap(), errors);
+    clean(&gpu);
+}
+
+/// An indirect draw of one instance from instance 2: what the device
+/// made of it.
+fn from_instance_two<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<(), GpuError>
+where
+    G: Provide<CreateImage>
+        + Provide<CreateBuffer>
+        + for<'a> Provide<CreateProgram<'a>>
+        + for<'a> Perform<Upload<'a>>
+        + for<'a> Perform<Draw<'a>>
+        + Perform<Finish>,
+{
+    let pipeline = DrawPipeline::new(spirv, "vs", spirv, "fs", Format::Rgba8Unorm);
+    let program = CreateProgram::draw("fill", ProgramKind::Draw(pipeline), &[]);
+    let target = CreateImage::new(4, 4, Format::Rgba8Unorm, ImageUsage::TARGET);
+    gpu.acquire(program, |gpu, p| {
+        gpu.acquire(target, |gpu, t| {
+            gpu.acquire(CreateBuffer::new(16, BufferUsage::INDIRECT), |gpu, ind| {
+                gpu.perform(Upload::new(*ind, &u32_bytes(&[3, 1, 0, 2])))?;
+                gpu.perform(Draw::new(*p, *t, 0).indirect(*ind, 0))?;
+                gpu.perform(Finish)
+            })
+        })
+    })
+}
+
+#[test]
+fn indirect_draws_start_at_their_first_instance() {
+    let shader = wgsl(FILL);
+    let mut sim = SimGpu::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&seen);
+    sim.emulate("fill", move |run| kept.lock().unwrap().push(run.firsts()));
+    // The simulation has the feature: it gives the command's first
+    // instance as it is.
+    from_instance_two(&mut sim, shader.spirv()).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [(0, 2)]);
+    let Some(mut gpu) = gpu() else { return };
+    let has = gpu
+        .inspect(DeviceInfo)
+        .features
+        .contains(GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE);
+    match from_instance_two(&mut gpu, shader.spirv()) {
+        Ok(()) => assert!(has, "drew indirectly without drawIndirectFirstInstance"),
+        Err(GpuError::Unsupported(why)) if !has => {
+            assert!(why.contains("drawIndirectFirstInstance"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    clean(&gpu);
+}

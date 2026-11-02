@@ -123,7 +123,8 @@ pub struct Run<'a> {
     slots: Vec<Slot>,
     targets: [Option<Area>; MAX_TARGETS],
     depth: Option<Area>,
-    vertex_buffers: [Option<(usize, u64)>; MAX_VERTEX_BUFFERS],
+    /// Each vertex buffer: its slot, offset and stride.
+    vertex_buffers: [Option<(usize, u64, u32)>; MAX_VERTEX_BUFFERS],
     index: Option<(usize, u64, IndexFormat)>,
     draw: Option<DrawArgs>,
 }
@@ -463,23 +464,53 @@ impl Run<'_> {
 
     /// For a draw: vertex buffer `slot`'s bytes, from its offset, if any.
     pub fn vertex_buffer(&self, slot: usize) -> Option<&[u8]> {
-        let (s, offset) = self.vertex_buffers.get(slot).copied().flatten()?;
+        let (s, offset, _) = self.vertex_buffers.get(slot).copied().flatten()?;
         Some(&self.slots[s].data[offset as usize..])
+    }
+
+    /// For a draw: element `n` of vertex buffer `slot` (vertex `n` of a
+    /// per-vertex one, instance `n` of a per-instance one), its stride's
+    /// bytes, if the program reads that buffer. What lies past the
+    /// buffer's end reads as zero bytes, never a panic: an index or an
+    /// indirect command may reach past it, which `Ash` makes defined with
+    /// `robustBufferAccess` (it reads as zeros or bytes of the buffer), so
+    /// an emulator reading vertices through this does what a device may.
+    pub fn vertex(&self, slot: usize, n: u32) -> Option<Vec<u8>> {
+        let (s, offset, stride) = self.vertex_buffers.get(slot).copied().flatten()?;
+        let data = &self.slots[s].data;
+        let start = offset.saturating_add(u64::from(n).saturating_mul(u64::from(stride)));
+        Some(
+            (0..u64::from(stride))
+                .map(|i| {
+                    usize::try_from(start.saturating_add(i))
+                        .ok()
+                        .and_then(|at| data.get(at))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .collect(),
+        )
     }
 
     /// For an indexed draw: the vertices it draws, by index: each index of
     /// the range drawn, plus the base vertex. `None` for a draw without
-    /// indices.
+    /// indices. An index past the index buffer's end (which only an
+    /// indirect command reaches: a direct draw's range is checked) reads
+    /// as 0.
     pub fn indices(&self) -> Option<Vec<u32>> {
         let (s, offset, format) = self.index?;
         let args = self.draw?;
         let bytes = &self.slots[s].data[offset as usize..];
         let size = format.size() as usize;
+        static ZERO: [u8; 4] = [0; 4];
         let first = args.first as usize;
         Some(
-            (first..first + args.vertex_count as usize)
+            (first..first.saturating_add(args.vertex_count as usize))
                 .map(|i| {
-                    let b = &bytes[i * size..(i + 1) * size];
+                    let b = i
+                        .checked_mul(size)
+                        .and_then(|at| bytes.get(at..at + size))
+                        .unwrap_or(&ZERO[..size]);
                     let index = match format {
                         IndexFormat::U16 => u32::from(u16::from_le_bytes([b[0], b[1]])),
                         IndexFormat::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
@@ -646,6 +677,11 @@ impl Lookup for State {
     fn limits(&self) -> &Limits {
         &Limits::MINIMUM
     }
+
+    /// As a device with only the formats every one filters linearly.
+    fn filters_linearly(&self, _: u64, format: crate::Format) -> bool {
+        validate::filters_linearly_everywhere(format)
+    }
 }
 
 /// A simulated GPU: buffers and images are bytes in memory, uploads,
@@ -653,10 +689,15 @@ impl Lookup for State {
 /// same code [`Ash`] checks it with: resources, ranges, usages, binding
 /// kinds, a program's code (a [`Shader`](crate::Shader)'s through and
 /// through, a [`Spirv::new_unchecked`](crate::Spirv::new_unchecked)'s
-/// header, instruction stream, entry point and workgroup size), and a
-/// dispatch's workgroups against [`Limits::MINIMUM`], its limits (and,
-/// which `Ash` cannot, an indirect dispatch's counts): see the crate's
-/// [What is checked](crate#what-is-checked).
+/// header, instruction stream, entry point and workgroup size), and what
+/// depends on the device as the least device decides it: a dispatch's
+/// workgroups, a program's bindings and the buffers bound to it against
+/// [`Limits::MINIMUM`], its limits (and, which `Ash` cannot, an indirect
+/// dispatch's counts), and a linear sampler's image against the formats
+/// every Vulkan device filters linearly (not integer, depth, 32-bit float
+/// or 16-bit normalized ones). It has every [`GpuFeatures`](crate::GpuFeatures)
+/// flag, so takes indirect draws' first instances as given. See the
+/// crate's [What is checked](crate#what-is-checked).
 ///
 /// It never executes SPIR-V. A program runs by the CPU function given for
 /// its label with [`emulate`](Self::emulate); one without does nothing, but
@@ -843,9 +884,14 @@ impl State {
                 }
             }
             depth = d.depth.map(|t| area(self, t.image.raw(), t.mip, t.layer));
+            let strides = validate::program(&*self, d.program.raw())
+                .ok()
+                .and_then(|p| p.draw.map(|i| i.vertex_buffers))
+                .unwrap_or_default();
             for (slot, v) in d.vertex_buffers.iter().enumerate() {
                 if let Some(v) = v {
-                    vertex_buffers[slot] = Some((slot_of(self, v.buffer.raw()), v.offset));
+                    let stride = strides[slot].map_or(0, |(stride, _)| stride);
+                    vertex_buffers[slot] = Some((slot_of(self, v.buffer.raw()), v.offset, stride));
                 }
             }
             index = d
@@ -1151,6 +1197,7 @@ impl Perform<Opening<CreateProgram<'_>>> for SimGpu {
             push_constants: op.push_constants,
             constants: op.constants.to_vec(),
             needs: code.needs,
+            filtered: code.filtered,
             draw,
         };
         let id = state.add(info, 0);

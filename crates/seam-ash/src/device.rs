@@ -45,12 +45,12 @@ use crate::validate::{self, Lookup};
 use crate::{
     AddressMode, AttrFormat, Bind, BindingKind, BlendFactor, BlendOp, BlitImage, BorderColor,
     Buffer, BufferUsage, ColorMask, ColorTarget, Compare, CopyBuffer, CopyImage, CreateBuffer,
-    CreateImage, CreateProgram, CreateSampler, Cull, DepthLoad, DeviceInfo, Dispatch,
-    DispatchIndirect, Download, DownloadImage, Draw, DrawInfo, FillBuffer, Filter, Finish, Format,
-    FrontFace, GenerateMips, GpuError, GpuFeatures, GpuInfo, GpuKind, Image, ImageKind,
-    ImageRegion, ImageUsage, Import, IndexFormat, IsDone, Limits, Load, PolygonMode, Program,
-    ProgramKind, ResInfo, Sampler, StencilFace, StencilOp, Step, SubgroupOps, Submit, Topology,
-    Upload, UploadImage,
+    CreateImage, CreateProgram, CreateSampler, Cull, DepthLoad, DescriptorLimits, DeviceInfo,
+    Dispatch, DispatchIndirect, Download, DownloadImage, Draw, DrawInfo, FillBuffer, Filter,
+    Finish, Format, FrontFace, GenerateMips, GpuError, GpuFeatures, GpuInfo, GpuKind, Image,
+    ImageKind, ImageRegion, ImageUsage, Import, IndexFormat, IsDone, Limits, Load, PolygonMode,
+    Program, ProgramKind, ResInfo, Sampler, StencilFace, StencilOp, Step, SubgroupOps, Submit,
+    Topology, Upload, UploadImage,
 };
 use crate::{Queries, QueryKind};
 
@@ -408,6 +408,8 @@ struct Features {
     cube_array: bool,
     /// More than one indirect draw at once.
     multi_draw_indirect: bool,
+    /// Indirect draws' first instances.
+    draw_indirect_first_instance: bool,
     /// Timestamps on the queue.
     timestamps: bool,
     /// Buffer device addresses.
@@ -427,6 +429,10 @@ impl Features {
             (self.bc, GpuFeatures::BC),
             (self.cube_array, GpuFeatures::CUBE_ARRAY),
             (self.multi_draw_indirect, GpuFeatures::MULTI_DRAW_INDIRECT),
+            (
+                self.draw_indirect_first_instance,
+                GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE,
+            ),
             (self.timestamps, GpuFeatures::TIMESTAMPS),
             (self.addresses, GpuFeatures::ADDRESSES),
             (self.precise_occlusion, GpuFeatures::PRECISE_OCCLUSION),
@@ -480,6 +486,20 @@ fn limits(l: &vk::PhysicalDeviceLimits, sub: &vk::PhysicalDeviceSubgroupProperti
         storage_buffer_range: l.max_storage_buffer_range,
         uniform_buffer_range: l.max_uniform_buffer_range,
         bindings_per_stage: l.max_per_stage_resources,
+        stage_descriptors: DescriptorLimits {
+            samplers: l.max_per_stage_descriptor_samplers,
+            uniform_buffers: l.max_per_stage_descriptor_uniform_buffers,
+            storage_buffers: l.max_per_stage_descriptor_storage_buffers,
+            sampled_images: l.max_per_stage_descriptor_sampled_images,
+            storage_images: l.max_per_stage_descriptor_storage_images,
+        },
+        set_descriptors: DescriptorLimits {
+            samplers: l.max_descriptor_set_samplers,
+            uniform_buffers: l.max_descriptor_set_uniform_buffers,
+            storage_buffers: l.max_descriptor_set_storage_buffers,
+            sampled_images: l.max_descriptor_set_sampled_images,
+            storage_images: l.max_descriptor_set_storage_images,
+        },
         // The highest bit set: the most samples.
         samples: if samples == 0 {
             1
@@ -521,6 +541,11 @@ struct Dev {
     /// How far it goes, for the checks that need it (a dispatch's
     /// workgroups).
     limits: Limits,
+    /// Whether each format filters linearly in optimal tiling, as asked.
+    linear: Mutex<HashMap<Format, bool>>,
+    /// The images whose tiling (a dmabuf's modifier) does not filter
+    /// linearly, though their format may.
+    unfiltered: std::collections::HashSet<u64>,
     /// Nanoseconds per timestamp tick, and the bits a timestamp has.
     timestamps: (f64, u32),
     mem: vk::PhysicalDeviceMemoryProperties,
@@ -545,6 +570,23 @@ impl Lookup for Dev {
 
     fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    fn filters_linearly(&self, id: u64, format: Format) -> bool {
+        if self.unfiltered.contains(&id) {
+            return false;
+        }
+        let mut known = self.linear.lock().unwrap_or_else(PoisonError::into_inner);
+        *known.entry(format).or_insert_with(|| {
+            // SAFETY: a plain query.
+            let props = unsafe {
+                self.instance
+                    .get_physical_device_format_properties(self.physical, vk_format(format))
+            };
+            props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        })
     }
 }
 
@@ -947,7 +989,7 @@ impl Dev {
         let Some((physical, family, props)) = picked else {
             destroy_instance(&debug);
             return Err(GpuError::Unsupported(
-                "no Vulkan 1.3 device with dynamic rendering, synchronization2 and a graphics and compute queue".into(),
+                "no Vulkan 1.3 device with dynamic rendering, synchronization2, robust buffer access and a graphics and compute queue".into(),
             ));
         };
 
@@ -981,12 +1023,19 @@ impl Dev {
             bc: has10.texture_compression_bc == vk::TRUE,
             cube_array: has10.image_cube_array == vk::TRUE,
             multi_draw_indirect: has10.multi_draw_indirect == vk::TRUE,
+            draw_indirect_first_instance: has10.draw_indirect_first_instance == vk::TRUE,
             timestamps: timestamp_bits > 0 && props.limits.timestamp_period > 0.0,
             addresses: has12.buffer_device_address == vk::TRUE,
             precise_occlusion: has10.occlusion_query_precise == vk::TRUE,
             memory_model: has12.vulkan_memory_model == vk::TRUE,
         };
+        // Robust buffer access, which every device `pick` takes has: an
+        // index (or an indirect command) may reach a vertex past a vertex
+        // buffer's end, which seam cannot check on the CPU, and without it
+        // that is undefined. It costs some speed on some GPUs.
         let f10 = vk::PhysicalDeviceFeatures::default()
+            .robust_buffer_access(true)
+            .draw_indirect_first_instance(features.draw_indirect_first_instance)
             .fill_mode_non_solid(features.fill_mode_non_solid)
             .independent_blend(features.independent_blend)
             .texture_compression_bc(features.bc)
@@ -1094,6 +1143,8 @@ impl Dev {
             ext,
             features,
             limits: info.limits,
+            linear: Mutex::new(HashMap::new()),
+            unfiltered: std::collections::HashSet::new(),
             timestamps: (f64::from(props.limits.timestamp_period), timestamp_bits),
             mem,
             pool,
@@ -1109,8 +1160,9 @@ impl Dev {
         Ok((dev, info))
     }
 
-    /// The best device: Vulkan 1.3, the features, a graphics and compute
-    /// queue.
+    /// The best device: Vulkan 1.3, the features (dynamic rendering,
+    /// synchronization2, and robust buffer access, without which an index
+    /// past a vertex buffer is undefined), a graphics and compute queue.
     fn pick(
         instance: &ash::Instance,
         prefer: Option<GpuKind>,
@@ -1126,13 +1178,14 @@ impl Dev {
                 let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
                 instance.get_physical_device_features2(pd, &mut f2);
+                let robust = f2.features.robust_buffer_access;
                 (
                     props,
                     families,
-                    (f13.dynamic_rendering, f13.synchronization2),
+                    (f13.dynamic_rendering, f13.synchronization2, robust),
                 )
             };
-            if props.api_version < vk::API_VERSION_1_3 || f13 != (vk::TRUE, vk::TRUE) {
+            if props.api_version < vk::API_VERSION_1_3 || f13 != (vk::TRUE, vk::TRUE, vk::TRUE) {
                 continue;
             }
             let want = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
@@ -1807,6 +1860,7 @@ impl Dev {
         let Some(res) = self.res.remove(&id) else {
             return;
         };
+        self.unfiltered.remove(&id);
         if res.last_use <= self.completed {
             self.destroy_kind(res.kind);
         } else {
@@ -2234,6 +2288,7 @@ impl Dev {
                 push_constants: op.push_constants,
                 constants: op.constants.to_vec(),
                 needs: code.needs,
+                filtered: code.filtered,
                 draw: match &op.kind {
                     ProgramKind::Draw(p) => Some(DrawInfo::of(p)),
                     ProgramKind::Compute { .. } => None,
@@ -2733,6 +2788,15 @@ impl Dev {
         }
         let indirect = match op.indirect {
             Some(ind) => {
+                // The GPU reads each command's first instance; without
+                // the feature, one that is not 0 is undefined.
+                if !self.features.draw_indirect_first_instance {
+                    return Err(GpuError::Unsupported(
+                        "this device draws indirectly only with drawIndirectFirstInstance, \
+                         which it lacks (GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE)"
+                            .into(),
+                    ));
+                }
                 if ind.count > 1 && !self.features.multi_draw_indirect {
                     return Err(GpuError::Unsupported(
                         "this device draws one indirect command at a time".into(),
@@ -2899,7 +2963,11 @@ impl Dev {
         let stencil = matches!(&depth, Some((_, true)));
         // SAFETY: every attachment is in its attachment layout and the
         // pipeline's formats; the set and push constants match its layout;
-        // the buffers were validated.
+        // the buffers were validated, their offsets within them; vertices
+        // an index or indirect command reaches past a vertex buffer are
+        // defined, as `robustBufferAccess` is on; an indirect command's
+        // first instance is defined, as indirect draws happen only with
+        // `drawIndirectFirstInstance` on.
         unsafe {
             if let Some((pool, index)) = occlusion {
                 self.device.cmd_reset_query_pool(cmd, pool, index, 1);

@@ -18,6 +18,58 @@ pub(crate) trait Lookup {
     fn info(&self, id: u64) -> Option<&ResInfo>;
     /// The device's limits, for the checks that need them.
     fn limits(&self) -> &crate::Limits;
+    /// Whether image `id` (of `format`) can be sampled with a linear
+    /// filter: its format features, for the tiling it has, include
+    /// `SAMPLED_IMAGE_FILTER_LINEAR`.
+    fn filters_linearly(&self, id: u64, format: Format) -> bool;
+}
+
+/// Whether every Vulkan 1.3 device filters `format` linearly, in optimal
+/// tiling: the specification's required format support. Integer, depth,
+/// 32-bit float and 16-bit normalized formats are not required to; the
+/// 8-bit, 16-bit float and packed colour formats are, and the
+/// BC-compressed ones where the device has them at all.
+pub(crate) const fn filters_linearly_everywhere(format: Format) -> bool {
+    use Format as F;
+    match format {
+        F::R8Unorm
+        | F::Rg8Unorm
+        | F::Rgba8Unorm
+        | F::Rgba8Snorm
+        | F::Bgra8Unorm
+        | F::Rgba8Srgb
+        | F::Bgra8Srgb
+        | F::R16Float
+        | F::Rg16Float
+        | F::Rgba16Float
+        | F::Rgb10A2Unorm
+        | F::Rg11B10Float
+        | F::Bc1Unorm
+        | F::Bc1Srgb
+        | F::Bc3Unorm
+        | F::Bc3Srgb
+        | F::Bc4Unorm
+        | F::Bc5Unorm
+        | F::Bc6hUfloat
+        | F::Bc7Unorm
+        | F::Bc7Srgb => true,
+        F::R8Uint
+        | F::Rgba8Uint
+        | F::R16Unorm
+        | F::Rgba16Unorm
+        | F::R16Uint
+        | F::R32Float
+        | F::Rg32Float
+        | F::Rgba32Float
+        | F::R32Uint
+        | F::Rg32Uint
+        | F::Rgba32Uint
+        | F::R32Sint
+        | F::D16Unorm
+        | F::D32Float
+        | F::D24UnormS8Uint
+        | F::D32FloatS8Uint => false,
+    }
 }
 
 fn gone(what: &str, id: u64) -> GpuError {
@@ -184,6 +236,7 @@ pub(crate) struct ProgramInfo<'a> {
     pub push_constants: u32,
     pub draw: Option<&'a DrawInfo>,
     pub needs: &'a [Need],
+    pub filtered: &'a [(usize, usize)],
 }
 
 pub(crate) fn program(l: &impl Lookup, id: u64) -> Result<ProgramInfo<'_>, GpuError> {
@@ -196,6 +249,7 @@ pub(crate) fn program(l: &impl Lookup, id: u64) -> Result<ProgramInfo<'_>, GpuEr
             push_constants,
             draw,
             needs,
+            filtered,
             ..
         }) => Ok(ProgramInfo {
             label,
@@ -205,6 +259,7 @@ pub(crate) fn program(l: &impl Lookup, id: u64) -> Result<ProgramInfo<'_>, GpuEr
             push_constants: *push_constants,
             draw: draw.as_ref(),
             needs,
+            filtered,
         }),
         _ => Err(gone("program", id)),
     }
@@ -818,6 +873,9 @@ pub(crate) struct StageCode<'a> {
 pub(crate) struct Prepared<'a> {
     pub stages: Vec<StageCode<'a>>,
     pub needs: Vec<Need>,
+    /// The texture and sampler elements, by slot, the program may sample
+    /// the one with the other.
+    pub filtered: Vec<(usize, usize)>,
 }
 
 /// Checks a program, against the device's `limits`, and readies its code.
@@ -827,6 +885,11 @@ pub(crate) fn create_program<'a>(
 ) -> Result<Prepared<'a>, GpuError> {
     let label = op.label;
     shape(op)?;
+    descriptors(op, limits)?;
+    let (kinds, _) = slots(op);
+    let kinds = &kinds;
+    let of = |kind: BindingKind| (0..kinds.len()).filter(move |&i| kinds[i] == kind);
+    let mut filtered: Vec<(usize, usize)> = Vec::new();
     let stages: Vec<(crate::Spirv<'a>, &str, Stage)> = match op.kind {
         ProgramKind::Compute { spirv, entry } => vec![(spirv, entry, Stage::Compute)],
         ProgramKind::Draw(p) => vec![
@@ -849,6 +912,11 @@ pub(crate) fn create_program<'a>(
         let stage_code = match code_.0 {
             crate::shader::Code::Unchecked(words) => {
                 code(words, entry, stage, label, op.constants, limits, false)?;
+                // Which texture it samples with which sampler is not
+                // known: any with any.
+                for t in of(BindingKind::Texture) {
+                    filtered.extend(of(BindingKind::Sampler).map(|s| (t, s)));
+                }
                 StageCode {
                     words: Cow::Borrowed(words),
                     specialize: true,
@@ -859,6 +927,9 @@ pub(crate) fn create_program<'a>(
                 let mut p = crate::shader::prepare(shader, op, entry, stage, limits, &mut needs)?;
                 code(&p.words, entry, stage, label, &[], limits, true)?;
                 let words = Cow::Owned(core::mem::take(&mut p.words));
+                for &(t, s) in &p.sampled {
+                    filtered.push((first_slot(op, t), first_slot(op, s)));
+                }
                 checked.push((stage, p));
                 StageCode {
                     words,
@@ -872,7 +943,108 @@ pub(crate) fn create_program<'a>(
     if let [(Stage::Vertex, v), (Stage::Fragment, f)] = checked.as_slice() {
         crate::shader::interface(label, v, f)?;
     }
-    Ok(Prepared { stages: out, needs })
+    filtered.sort_unstable();
+    filtered.dedup();
+    Ok(Prepared {
+        stages: out,
+        needs,
+        filtered,
+    })
+}
+
+/// A program's bindings, counted by kind against the device's limits:
+/// each of its stages sees them all (`Ash` makes them visible to every
+/// stage), in its one descriptor set.
+fn descriptors(op: &CreateProgram<'_>, limits: &crate::Limits) -> Result<(), GpuError> {
+    let label = op.label;
+    let mut n = crate::DescriptorLimits {
+        samplers: 0,
+        uniform_buffers: 0,
+        storage_buffers: 0,
+        sampled_images: 0,
+        storage_images: 0,
+    };
+    let mut all = 0u64;
+    for (i, kind) in op.bindings.iter().enumerate() {
+        let count = op.counts.get(i).copied().unwrap_or(1);
+        all += u64::from(count);
+        let add = |x: &mut u32| *x = x.saturating_add(count);
+        match kind {
+            BindingKind::UniformBuffer => add(&mut n.uniform_buffers),
+            BindingKind::StorageBuffer => add(&mut n.storage_buffers),
+            BindingKind::SampledImage => {
+                add(&mut n.samplers);
+                add(&mut n.sampled_images);
+            }
+            BindingKind::Texture => add(&mut n.sampled_images),
+            BindingKind::Sampler => add(&mut n.samplers),
+            BindingKind::StorageImage => add(&mut n.storage_images),
+        }
+    }
+    let (stage, set) = (limits.stage_descriptors, limits.set_descriptors);
+    for (what, field, has, per_stage, per_set) in [
+        (
+            "samplers",
+            "samplers",
+            n.samplers,
+            stage.samplers,
+            set.samplers,
+        ),
+        (
+            "uniform buffers",
+            "uniform_buffers",
+            n.uniform_buffers,
+            stage.uniform_buffers,
+            set.uniform_buffers,
+        ),
+        (
+            "storage buffers",
+            "storage_buffers",
+            n.storage_buffers,
+            stage.storage_buffers,
+            set.storage_buffers,
+        ),
+        (
+            "sampled images",
+            "sampled_images",
+            n.sampled_images,
+            stage.sampled_images,
+            set.sampled_images,
+        ),
+        (
+            "storage images",
+            "storage_images",
+            n.storage_images,
+            stage.storage_images,
+            set.storage_images,
+        ),
+    ] {
+        if has > per_stage {
+            return Err(invalid(format!(
+                "program `{label}` binds {has} {what}, and each of its stages sees them all: \
+                 more than the device's {per_stage} a stage (Limits::stage_descriptors.{field})"
+            )));
+        }
+        if has > per_set {
+            return Err(invalid(format!(
+                "program `{label}` binds {has} {what}, more than the device's {per_set} in a \
+                 descriptor set (Limits::set_descriptors.{field})"
+            )));
+        }
+    }
+    // The fragment stage sees the colour targets too.
+    if let ProgramKind::Draw(p) = op.kind {
+        all += p.targets.iter().flatten().count() as u64;
+    }
+    if all > u64::from(limits.bindings_per_stage) {
+        return Err(invalid(format!(
+            "program `{label}` binds {all} resources (its colour targets counted), and each of \
+             its stages sees them all: more than the device's {} a stage \
+             (Limits::bindings_per_stage)",
+            limits.bindings_per_stage
+        )));
+    }
+    Ok(())
 }
 
 /// The checks of a program that are not of its code.
@@ -1186,6 +1358,29 @@ pub(crate) fn copy(l: &impl Lookup, op: &CopyBuffer) -> Result<(), GpuError> {
     Ok(())
 }
 
+/// That `img`, sampled with `smp`, filters as the sampler does: a linear
+/// filter needs a format (and tiling) the device filters linearly.
+fn linear(
+    l: &impl Lookup,
+    label: &str,
+    what: &str,
+    img: crate::Image,
+    smp: crate::Sampler,
+) -> Result<(), GpuError> {
+    let s = sampler(l, smp.raw())?;
+    let format = image(l, img.raw())?.format;
+    if (s.mag == crate::Filter::Linear || s.min == crate::Filter::Linear)
+        && !l.filters_linearly(img.raw(), format)
+    {
+        return Err(invalid(format!(
+            "program `{label}`: {what} is a {format:?} image, which this device does not \
+             filter linearly, and its sampler filters with Filter::Linear (use \
+             Filter::Nearest)"
+        )));
+    }
+    Ok(())
+}
+
 /// Checks bindings against a program's layout, and each resource's usage.
 fn bindings(
     l: &impl Lookup,
@@ -1236,6 +1431,26 @@ fn bindings(
                 name(i)
             )));
         }
+        // A program is given the whole buffer: within the device's range.
+        let ranged = match *b {
+            Bind::Uniform(buf) => Some((buf, l.limits().uniform_buffer_range, "uniform")),
+            Bind::Storage(buf) => Some((buf, l.limits().storage_buffer_range, "storage")),
+            _ => None,
+        };
+        if let Some((buf, max, what)) = ranged {
+            let (size, _) = buffer(l, buf.raw())?;
+            if size > u64::from(max) {
+                return Err(invalid(format!(
+                    "program `{}`: {} is a {what} buffer of {size} bytes, more than the \
+                     device's {max} (Limits::{what}_buffer_range)",
+                    p.label,
+                    name(i)
+                )));
+            }
+        }
+        if let Bind::Sampled(img, smp) = *b {
+            linear(l, p.label, &name(i), img, smp)?;
+        }
         // What a checked shader reads it as.
         match (p.needs.get(i).copied().unwrap_or(Need::Any), *b) {
             (Need::Buffer { min }, Bind::Uniform(buf) | Bind::Storage(buf)) => {
@@ -1275,6 +1490,18 @@ fn bindings(
                 }
             }
             _ => {}
+        }
+    }
+    // Each texture, with each sampler it may be sampled with.
+    for &(t, s) in p.filtered {
+        if let (Some(Bind::Texture(img)), Some(Bind::Sampler(smp))) = (bound.get(t), bound.get(s)) {
+            linear(
+                l,
+                p.label,
+                &format!("{}, sampled with {},", name(t), name(s)),
+                *img,
+                *smp,
+            )?;
         }
     }
     if push.len() as u32 != p.push_constants {
@@ -1541,7 +1768,17 @@ pub(crate) fn draw(l: &impl Lookup, op: &Draw<'_>) -> Result<(), GpuError> {
                         "draw: vertex buffer {slot} was not created for vertices"
                     )));
                 }
-                // Indexed draws read where the indices say: unchecked.
+                // Binding it at or past its end is undefined, robust
+                // access or not.
+                if v.offset >= size {
+                    return Err(invalid(format!(
+                        "draw: vertex buffer {slot} is bound at byte {}, and it has {size}: bind it within",
+                        v.offset
+                    )));
+                }
+                // Vertices past its end read as zeros or bytes of it (`Ash`
+                // turns `robustBufferAccess` on): what an index or an
+                // indirect command reaches is not checked.
                 let elements = match step {
                     Step::Vertex if op.index.is_some() => 0,
                     Step::Vertex => u64::from(op.first) + vertices,
@@ -1567,6 +1804,12 @@ pub(crate) fn draw(l: &impl Lookup, op: &Draw<'_>) -> Result<(), GpuError> {
             return Err(invalid(
                 "draw: the index buffer's offset is not a multiple of the index size",
             ));
+        }
+        if index.offset >= size {
+            return Err(invalid(format!(
+                "draw: the index buffer is bound at byte {}, and it has {size}: bind it within",
+                index.offset
+            )));
         }
         let needed = index.offset + index.format.size() * (u64::from(op.first) + vertices);
         if op.indirect.is_none() && needed > size {

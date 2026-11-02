@@ -410,6 +410,10 @@ mod dmabuf {
                     format,
                 ),
             );
+            // Its features are its modifier's, not the format's.
+            if !tiling.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+                self.unfiltered.insert(id);
+            }
             Ok(Image(id))
         }
 

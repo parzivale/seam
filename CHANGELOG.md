@@ -23,7 +23,13 @@
   reads must be within `Limits::workgroups`), and its `buffer` and
   `offset` are read with methods. `GpuFeatures::MEMORY_MODEL` says
   whether a device runs modules declaring the Vulkan memory model, as
-  rust-gpu's do.
+  rust-gpu's do. `Ash` opens only a device with `robustBufferAccess`, and turns it
+  on (an index past a vertex buffer is otherwise undefined; it costs some
+  GPU speed). Indirect draws need `drawIndirectFirstInstance`
+  (`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`), else fail with
+  `Unsupported`. `Limits` gains `stage_descriptors` and `set_descriptors`
+  (a new `DescriptorLimits`); `Run::vertex` reads a vertex as robust
+  access does, zeros past the buffer.
 
 ### Fixes
 
@@ -42,7 +48,15 @@
   the same checks, so the simulation refuses what the device would (and
   its indirect dispatches check the counts as it runs, which `Ash`
   cannot). Shader code `&[]`, which examples passed to the simulation, is
-  now refused.
+  now refused. Also refused, by both: a program with more bindings of a kind
+  than a stage or a descriptor set takes (`Limits::stage_descriptors`,
+  `set_descriptors`, `bindings_per_stage`); a uniform or storage buffer
+  bound past `Limits::uniform_buffer_range` or `storage_buffer_range`; an
+  image sampled with a `Filter::Linear` sampler in a format (or dmabuf
+  modifier) the device does not filter linearly (`SimGpu`: those every
+  device filters); vertex and index buffers bound at or past their end.
+  `SimGpu`'s `Run::indices` reads an index past its buffer as 0, not a
+  panic.
 - `seam-test`: a deadlock on the deterministic runtime or threads names its
   schedule seed and how to replay it, as the testing guide said it did:
   `(schedule seed 7; replay with Threads::with_seed(sim, 7))`.

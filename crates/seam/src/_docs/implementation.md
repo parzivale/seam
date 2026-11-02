@@ -246,7 +246,7 @@ Changing the environment while another thread reads it is undefined
 behaviour on most platforms, so `Std` only reads it.
 `seam_std::env::WritableEnv` changes it; it is made by an `unsafe fn new()`
 that carries `set_var`'s contract, and is `!Send`. Apart from seam-ash, it
-is the only `unsafe` in seam.
+is the only `unsafe` in seam (see the support policy below).
 
 ## The simulation
 
@@ -338,5 +338,21 @@ a program copies it into each crate that should stay sans-effect.
   one compares the published crate with itself and reports nothing.
 - **`unsafe`:** denied in every crate but two: seam-std allows it on
   `WritableEnv` alone, and seam-ash on its Vulkan calls (feature `ash`),
-  on `CreateSwapchain::new` and `Window`'s `Send` and `Sync`, and on Apple
+  on `CreateSwapchain::new`, `Window`'s `Send` and `Sync`,
+  `Spirv::new_unchecked` and `DispatchIndirect::new`, and on Apple
   targets on `IoSurface::from_raw` and `IoSurface`'s `Send` and `Sync`.
+  A caller needs `unsafe` only for five promises, each stating its
+  contract under `# Safety`:
+  - `WritableEnv::new`: no other thread reads or changes the environment
+    while it is changed.
+  - `Spirv::new_unchecked`: raw SPIR-V (rust-gpu's, say) is valid, reads
+    and writes only within its resources, keeps to the device's workgroup
+    limits, and matches its pipeline. The safe way is `Shader` (feature
+    `naga`, on by default): naga validates WGSL or SPIR-V and writes the
+    SPIR-V the driver gets, with every access bounds-checked.
+  - `DispatchIndirect::new`: the counts the GPU reads from the buffer are
+    within `Limits::workgroups`; Vulkan does not check them (`SimGpu`
+    does, so there the promise is not needed).
+  - `CreateSwapchain::new`: the window and display outlive the swapchain.
+  - `IoSurface::from_raw` (Apple): a valid `IOSurfaceRef` of that size and
+    format, alive for the borrow.

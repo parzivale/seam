@@ -64,10 +64,19 @@ feature, so a core written against them runs on any handler. They are
   root. The workspace denies `unsafe_code`, and every crate forbids it
   but two, each allowing it only where it must: seam-std on those items,
   and seam-ash on its Vulkan calls (with its `ash` feature), every one of
-  which is `unsafe`, and, with or without it, on `CreateSwapchain::new`
-  (the window must outlive the swapchain), `Window`'s `Send` and `Sync`,
-  and on Apple targets `IoSurface::from_raw` and `IoSurface`'s `Send` and
-  `Sync`.
+  which is `unsafe`, and, with or without it, on `CreateSwapchain::new`,
+  `Window`'s `Send` and `Sync`, `Spirv::new_unchecked`,
+  `DispatchIndirect::new`, and on Apple targets `IoSurface::from_raw` and
+  `IoSurface`'s `Send` and `Sync`. A caller writes `unsafe` only to call
+  one of five promises: `WritableEnv::new` (no other thread touches the
+  environment), `Spirv::new_unchecked` (raw SPIR-V is valid, stays within
+  its resources and the device's workgroup limits, and matches its
+  pipeline; the safe way is `Shader`, which naga validates and rewrites
+  with every access bounds-checked), `DispatchIndirect::new` (the counts
+  the GPU reads are within `Limits::workgroups`, which Vulkan does not
+  check), `CreateSwapchain::new` (the window and display outlive the
+  swapchain) and `IoSurface::from_raw` (a valid `IOSurfaceRef` of that
+  size and format, alive for the borrow).
 - `process`: `RunCommand`, and `SpawnChild`, an acquisition lending a
   running child to a scope: written to and read like a stream (stdin and
   stdout), with `ReadErr`, `CloseStdin`, `Wait`, `Kill` and `ChildId`.

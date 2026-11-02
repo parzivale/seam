@@ -8,8 +8,31 @@ use seam_core::prelude::*;
 use shaders::spirv_std::glam::{UVec3, vec2};
 
 /// The shaders' SPIR-V, as rust-gpu wrote it.
-fn spirv() -> Vec<u32> {
-    bytes_u32(include_bytes!("../shaders/shaders.spv"))
+static WORDS: std::sync::LazyLock<Vec<u32>> =
+    std::sync::LazyLock::new(|| bytes_u32(include_bytes!("../shaders/shaders.spv")));
+
+/// The shaders, for a program. naga does not read rust-gpu's modules, so
+/// they have no checked path.
+fn spirv() -> Spirv<'static> {
+    // SAFETY: rust-gpu's output, which `spirv-builder` runs `spirv-val`
+    // on: valid SPIR-V for Vulkan. It needs `Shader` and `VulkanMemoryModel`,
+    // and `gpu` runs it only on a device with GpuFeatures::MEMORY_MODEL.
+    // Its resources are what the programs here declare: `double` reads
+    // storage buffer 0 within `numbers.len()`, in workgroups of 64 (under
+    // every device's 128); `heights_vs` samples a flat 2D image through a
+    // combined image sampler at binding 0, reads 8 bytes of push
+    // constants, and writes location 0 (flat) for `heights_fs`, which
+    // writes a `vec4` to its float target.
+    #[allow(unsafe_code)]
+    unsafe {
+        Spirv::new_unchecked(&WORDS)
+    }
+}
+
+#[test]
+fn naga_does_not_read_rust_gpus_modules() {
+    // Were this to change, the shaders could take the checked path.
+    assert!(Shader::from_spirv(&WORDS).is_err());
 }
 
 fn gpu() -> Option<Ash> {
@@ -17,7 +40,18 @@ fn gpu() -> Option<Ash> {
         validation: true,
         ..AshOptions::default()
     }) {
-        Ok(gpu) => Some(gpu),
+        Ok(gpu)
+            if gpu
+                .inspect(DeviceInfo)
+                .features
+                .contains(GpuFeatures::MEMORY_MODEL) =>
+        {
+            Some(gpu)
+        }
+        Ok(_) => {
+            eprintln!("skipping the Vulkan half: rust-gpu's shaders need the Vulkan memory model");
+            None
+        }
         Err(e) => {
             eprintln!("skipping the Vulkan half: no device with validation ({e})");
             None
@@ -35,7 +69,7 @@ fn clean(gpu: &Ash) {
 }
 
 /// The core: doubles numbers with the `double` shader.
-fn double<G>(gpu: &mut G, spirv: &[u32], numbers: &[u32]) -> Result<Vec<u32>, GpuError>
+fn double<G>(gpu: &mut G, spirv: Spirv<'_>, numbers: &[u32]) -> Result<Vec<u32>, GpuError>
 where
     G: Provide<CreateBuffer>
         + for<'a> Provide<CreateProgram<'a>>
@@ -79,16 +113,16 @@ fn a_rust_compute_shader_on_the_gpu_and_in_the_simulation() {
         }
         run.buffer(0).copy_from_slice(&u32_bytes(&numbers));
     });
-    assert_eq!(double(&mut sim, &spirv(), &numbers).unwrap(), doubled);
+    assert_eq!(double(&mut sim, spirv(), &numbers).unwrap(), doubled);
 
     let Some(mut gpu) = gpu() else { return };
-    assert_eq!(double(&mut gpu, &spirv(), &numbers).unwrap(), doubled);
+    assert_eq!(double(&mut gpu, spirv(), &numbers).unwrap(), doubled);
     clean(&gpu);
 }
 
 /// The core: draws what the `heights` vertex shader reads from a 2x1
 /// heightmap at `uv`, and returns the first pixel.
-fn height_at<G>(gpu: &mut G, spirv: &[u32], uv: [f32; 2]) -> Result<[u8; 4], GpuError>
+fn height_at<G>(gpu: &mut G, spirv: Spirv<'_>, uv: [f32; 2]) -> Result<[u8; 4], GpuError>
 where
     G: Provide<CreateImage>
         + Provide<CreateSampler>
@@ -142,10 +176,10 @@ fn a_rust_vertex_shader_samples_a_heightmap() {
             .map(|c| (c * 255.0).round() as u8);
         run.target().0.copy_from_slice(&color);
     });
-    assert_eq!(height_at(&mut sim, &spirv(), uv).unwrap(), want);
+    assert_eq!(height_at(&mut sim, spirv(), uv).unwrap(), want);
 
     let Some(mut gpu) = gpu() else { return };
-    let got = height_at(&mut gpu, &spirv(), uv).unwrap();
+    let got = height_at(&mut gpu, spirv(), uv).unwrap();
     assert!(
         got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1),
         "{got:?}"

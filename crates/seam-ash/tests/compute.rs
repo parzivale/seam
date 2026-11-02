@@ -29,7 +29,14 @@ fn clean(gpu: &Ash) {
     );
 }
 
-fn wgsl(src: &str) -> Vec<u32> {
+/// WGSL, compiled and checked by naga: the safe way.
+fn wgsl(src: &str) -> Shader {
+    Shader::from_wgsl(src).expect("the WGSL compiles and validates")
+}
+
+/// WGSL as naga's SPIR-V words, for `Spirv::new_unchecked`: for what the
+/// checked path refuses (binding arrays), and to edit (`specialize`).
+fn raw(src: &str) -> Vec<u32> {
     let module = naga::front::wgsl::parse_str(src).expect("the WGSL parses");
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -93,7 +100,11 @@ where
                         *ind,
                         &u32_bytes(&[9, 9, input.len() as u32, 1, 1]),
                     ))?;
-                    gpu.perform(DispatchIndirect::new(program, &binds, *ind, 8))
+                    // SAFETY: the counts at byte 8 are those just uploaded:
+                    // [n, 1, 1], with n the 4 numbers, well within any limit.
+                    #[allow(unsafe_code)]
+                    let dispatch = unsafe { DispatchIndirect::new(program, &binds, *ind, 8) };
+                    gpu.perform(dispatch)
                 })?,
             }
             let mut out = vec![0; bytes.len()];
@@ -112,7 +123,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 fn scaled<G>(
     gpu: &mut G,
-    spirv: &[u32],
+    spirv: Spirv<'_>,
     by: Option<u32>,
     indirect: bool,
 ) -> Result<Vec<u32>, GpuError>
@@ -149,23 +160,29 @@ fn scaling_sim() -> SimGpu {
 
 #[test]
 fn constants_specialize_every_stage() {
-    let spirv = specialize(wgsl(SCALE), 777777, 7);
+    let words = specialize(raw(SCALE), 777777, 7);
+    // SAFETY: naga's SPIR-V of SCALE, with one 32-bit constant made a
+    // 32-bit specialization constant: still valid. It declares storage
+    // buffer 0, as the program does, and writes `data[id.x]` for the 4
+    // invocations of 4 groups of 1 over a buffer of 4 numbers.
+    #[allow(unsafe_code)]
+    let spirv = unsafe { Spirv::new_unchecked(&words) };
     let mut sim = scaling_sim();
     assert_eq!(
-        scaled(&mut sim, &spirv, Some(3), false).unwrap(),
+        scaled(&mut sim, spirv, Some(3), false).unwrap(),
         [3, 6, 9, 12]
     );
     assert_eq!(
-        scaled(&mut sim, &spirv, None, false).unwrap(),
+        scaled(&mut sim, spirv, None, false).unwrap(),
         [777777, 2 * 777777, 3 * 777777, 4 * 777777]
     );
     let Some(mut gpu) = gpu() else { return };
     assert_eq!(
-        scaled(&mut gpu, &spirv, Some(3), false).unwrap(),
+        scaled(&mut gpu, spirv, Some(3), false).unwrap(),
         [3, 6, 9, 12]
     );
     assert_eq!(
-        scaled(&mut gpu, &spirv, None, false).unwrap(),
+        scaled(&mut gpu, spirv, None, false).unwrap(),
         [777777, 2 * 777777, 3 * 777777, 4 * 777777]
     );
     clean(&gpu);
@@ -173,19 +190,58 @@ fn constants_specialize_every_stage() {
 
 #[test]
 fn dispatches_take_their_counts_from_a_buffer() {
-    let spirv = specialize(wgsl(SCALE), 777777, 7);
+    let words = specialize(raw(SCALE), 777777, 7);
+    // SAFETY: naga's SPIR-V of SCALE, with one 32-bit constant made a
+    // 32-bit specialization constant: still valid. It declares storage
+    // buffer 0, as the program does, and writes `data[id.x]` for the 4
+    // invocations of 4 groups of 1 over a buffer of 4 numbers.
+    #[allow(unsafe_code)]
+    let spirv = unsafe { Spirv::new_unchecked(&words) };
     assert_eq!(
-        scaled(&mut scaling_sim(), &spirv, Some(5), true).unwrap(),
+        scaled(&mut scaling_sim(), spirv, Some(5), true).unwrap(),
         [5, 10, 15, 20]
     );
     let Some(mut gpu) = gpu() else { return };
     assert_eq!(
-        scaled(&mut gpu, &spirv, Some(5), true).unwrap(),
+        scaled(&mut gpu, spirv, Some(5), true).unwrap(),
         [5, 10, 15, 20]
     );
     clean(&gpu);
 }
 
+/// SCALE with its factor a WGSL `override`, for the checked path: naga
+/// sets it from the program's constants.
+const SCALE_BY: &str = "
+@id(7) override by: u32 = 777777u;
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    data[id.x] = data[id.x] * by;
+}";
+
+#[test]
+fn checked_shaders_take_constants_too() {
+    let shader = wgsl(SCALE_BY);
+    let mut sim = scaling_sim();
+    assert_eq!(
+        scaled(&mut sim, shader.spirv(), Some(3), false).unwrap(),
+        [3, 6, 9, 12]
+    );
+    assert_eq!(
+        scaled(&mut sim, shader.spirv(), None, true).unwrap(),
+        [777777, 2 * 777777, 3 * 777777, 4 * 777777]
+    );
+    let Some(mut gpu) = gpu() else { return };
+    assert_eq!(
+        scaled(&mut gpu, shader.spirv(), Some(3), false).unwrap(),
+        [3, 6, 9, 12]
+    );
+    assert_eq!(
+        scaled(&mut gpu, shader.spirv(), None, true).unwrap(),
+        [777777, 2 * 777777, 3 * 777777, 4 * 777777]
+    );
+    clean(&gpu);
+}
 const TEXTURES: &str = "
 enable wgpu_binding_array;
 @group(0) @binding(0) var ts: binding_array<texture_2d<f32>, 3>;
@@ -197,7 +253,7 @@ fn main() {
     out[2] = textureLoad(ts[2], vec2<u32>(0u, 0u), 0);
 }";
 
-fn arrays<G>(gpu: &mut G, spirv: &[u32]) -> Result<Vec<f32>, GpuError>
+fn arrays<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<Vec<f32>, GpuError>
 where
     G: Provide<CreateImage>
         + Provide<CreateBuffer>
@@ -241,7 +297,15 @@ where
 
 #[test]
 fn a_binding_holds_an_array() {
-    let spirv = wgsl(TEXTURES);
+    let words = raw(TEXTURES);
+    // SAFETY: naga validated TEXTURES, with all its capabilities: binding
+    // arrays, which the checked path refuses (indexing one by a variable
+    // needs a feature `Ash` does not enable). It indexes the array by
+    // constants only, which every device does; it declares a 3-texture
+    // array at binding 0 and a storage buffer at 1, as the program does,
+    // and writes 48 bytes of the 48-byte buffer bound there.
+    #[allow(unsafe_code)]
+    let spirv = unsafe { Spirv::new_unchecked(&words) };
     let mut sim = SimGpu::new();
     sim.emulate("textures", |run| {
         // Every element is a binding of its own, in order.
@@ -249,9 +313,9 @@ fn a_binding_holds_an_array() {
         run.buffer(3).copy_from_slice(&f32_bytes(&out));
     });
     let want = [1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.2];
-    assert_eq!(arrays(&mut sim, &spirv).unwrap(), want);
+    assert_eq!(arrays(&mut sim, spirv).unwrap(), want);
     let Some(mut gpu) = gpu() else { return };
-    let real = arrays(&mut gpu, &spirv).unwrap();
+    let real = arrays(&mut gpu, spirv).unwrap();
     assert!(
         real.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3),
         "{real:?}"
@@ -268,7 +332,7 @@ const FILL: &str = "
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }
 ";
 
-fn indirect_draws<G>(gpu: &mut G, spirv: &[u32]) -> Result<[Vec<u8>; 2], GpuError>
+fn indirect_draws<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<[Vec<u8>; 2], GpuError>
 where
     G: Provide<CreateImage>
         + Provide<CreateBuffer>
@@ -310,7 +374,8 @@ where
 
 #[test]
 fn draws_take_their_counts_from_a_buffer() {
-    let spirv = wgsl(FILL);
+    let shader = wgsl(FILL);
+    let spirv = shader.spirv();
     let mut sim = SimGpu::new();
     sim.emulate("fill", |run| {
         let (vertices, instances) = run.counts();
@@ -323,7 +388,7 @@ fn draws_take_their_counts_from_a_buffer() {
     });
     let green: Vec<u8> = [0, 255, 0, 255].repeat(16);
     let want = [green.clone(), green];
-    assert_eq!(indirect_draws(&mut sim, &spirv).unwrap(), want);
+    assert_eq!(indirect_draws(&mut sim, spirv).unwrap(), want);
     let draws = sim
         .log()
         .iter()
@@ -339,7 +404,7 @@ fn draws_take_their_counts_from_a_buffer() {
         eprintln!("skipping: one indirect draw at a time here");
         return;
     }
-    assert_eq!(indirect_draws(&mut gpu, &spirv).unwrap(), want);
+    assert_eq!(indirect_draws(&mut gpu, spirv).unwrap(), want);
     clean(&gpu);
 }
 
@@ -367,7 +432,7 @@ fn devices_report_their_limits() {
     assert!(l.samples >= 4, "{l:?}");
 }
 
-fn mistakes<G>(gpu: &mut G, compute: &[u32], draw: &[u32]) -> Vec<String>
+fn mistakes<G>(gpu: &mut G, compute: Spirv<'_>, draw: Spirv<'_>) -> Vec<String>
 where
     G: Provide<CreateImage>
         + Provide<CreateBuffer>
@@ -404,13 +469,26 @@ where
                             let (p, d, plain, ind, t) = (*p, *d, *plain, *ind, *t);
                             let two = [Bind::Storage(plain), Bind::Storage(plain)];
                             let mixed = [Bind::Storage(plain), Bind::Uniform(plain)];
+                            // SAFETY: each is refused before anything runs (counts
+                            // in a buffer not made for them, at a misaligned or
+                            // out-of-range offset, for a draw program): no GPU
+                            // reads these counts.
+                            #[allow(unsafe_code)]
+                            let indirect = unsafe {
+                                [
+                                    DispatchIndirect::new(p, &two, plain, 0),
+                                    DispatchIndirect::new(p, &two, ind, 2),
+                                    DispatchIndirect::new(p, &two, ind, 24),
+                                    DispatchIndirect::new(d, &[], ind, 0),
+                                ]
+                            };
                             let results = [
                                 gpu.perform(Dispatch::new(p, &two[..1], [1, 1, 1])),
                                 gpu.perform(Dispatch::new(p, &mixed, [1, 1, 1])),
-                                gpu.perform(DispatchIndirect::new(p, &two, plain, 0)),
-                                gpu.perform(DispatchIndirect::new(p, &two, ind, 2)),
-                                gpu.perform(DispatchIndirect::new(p, &two, ind, 24)),
-                                gpu.perform(DispatchIndirect::new(d, &[], ind, 0)),
+                                gpu.perform(indirect[0]),
+                                gpu.perform(indirect[1]),
+                                gpu.perform(indirect[2]),
+                                gpu.perform(indirect[3]),
                                 gpu.perform(Draw::new(d, t, 0).indirect(plain, 0)),
                                 gpu.perform(Draw::new(d, t, 0).indirect_many(ind, 0, 2, 8)),
                                 gpu.perform(Draw::new(d, t, 0).indirect_many(ind, 0, 2, 18)),
@@ -433,16 +511,16 @@ where
 #[test]
 fn mistakes_fail_the_same_way_on_both() {
     let (compute, draw) = (wgsl(SCALE), wgsl(FILL));
-    let sim = mistakes(&mut SimGpu::new(), &compute, &draw);
+    let sim = mistakes(&mut SimGpu::new(), compute.spirv(), draw.spirv());
     assert_eq!(sim.len(), 13, "{sim:#?}");
     assert!(sim[4].contains("binding 0[1]"), "{sim:#?}");
     let Some(mut gpu) = gpu() else { return };
-    assert_eq!(mistakes(&mut gpu, &compute, &draw), sim);
+    assert_eq!(mistakes(&mut gpu, compute.spirv(), draw.spirv()), sim);
     clean(&gpu);
 }
 
 /// A draw, between two timestamps, counting its samples.
-fn measured<G>(gpu: &mut G, spirv: &[u32]) -> Result<([u64; 2], u64), GpuError>
+fn measured<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<([u64; 2], u64), GpuError>
 where
     G: Provide<CreateImage>
         + Provide<CreateQueries>
@@ -483,10 +561,11 @@ where
 
 #[test]
 fn queries_time_work_and_count_samples() {
-    let spirv = wgsl(FILL);
+    let shader = wgsl(FILL);
+    let spirv = shader.spirv();
     let mut sim = SimGpu::new();
     sim.emulate("fill", |run| run.pass_samples(16));
-    let ([start, end], passed) = measured(&mut sim, &spirv).unwrap();
+    let ([start, end], passed) = measured(&mut sim, spirv).unwrap();
     assert!(start < end, "{start} {end}");
     assert_eq!(passed, 16);
     let Some(mut gpu) = gpu() else { return };
@@ -495,7 +574,7 @@ fn queries_time_work_and_count_samples() {
         eprintln!("skipping: no timestamps here");
         return;
     }
-    let ([start, end], passed) = measured(&mut gpu, &spirv).unwrap();
+    let ([start, end], passed) = measured(&mut gpu, spirv).unwrap();
     assert!(start <= end, "{start} {end}");
     if features.contains(GpuFeatures::PRECISE_OCCLUSION) {
         assert_eq!(passed, 16);
@@ -505,7 +584,7 @@ fn queries_time_work_and_count_samples() {
     clean(&gpu);
 }
 
-fn tripled<G>(gpu: &mut G, spirv: &[u32]) -> Result<Vec<u32>, GpuError>
+fn tripled<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<Vec<u32>, GpuError>
 where
     G: Provide<CreateBuffer>
         + for<'a> Provide<CreateProgram<'a>>
@@ -531,7 +610,15 @@ where
 
 #[test]
 fn shaders_reach_buffers_through_their_addresses() {
-    let spirv = bytes_u32(include_bytes!("shaders/address.spv"));
+    let words = bytes_u32(include_bytes!("shaders/address.spv"));
+    // SAFETY: glslang's output for shaders/address.comp (its first lines
+    // say how it is built); naga does not read physical pointers. It declares only a
+    // 16-byte push constant block, as the program takes, and reads and
+    // writes the `count` numbers at the address it is given: here the 4
+    // of a 16-byte buffer made with BufferUsage::ADDRESS, on a device with
+    // GpuFeatures::ADDRESSES (checked before it runs on one).
+    #[allow(unsafe_code)]
+    let spirv = unsafe { Spirv::new_unchecked(&words) };
     let mut sim = SimGpu::new();
     sim.emulate("triple", |run| {
         let push = run.push();
@@ -544,7 +631,7 @@ fn shaders_reach_buffers_through_their_addresses() {
             .collect();
         memory[..count * 4].copy_from_slice(&u32_bytes(&tripled));
     });
-    assert_eq!(tripled(&mut sim, &spirv).unwrap(), [3, 6, 9, 12]);
+    assert_eq!(tripled(&mut sim, spirv).unwrap(), [3, 6, 9, 12]);
     let Some(mut gpu) = gpu() else { return };
     if !gpu
         .inspect(DeviceInfo)
@@ -554,7 +641,7 @@ fn shaders_reach_buffers_through_their_addresses() {
         eprintln!("skipping: no buffer addresses here");
         return;
     }
-    assert_eq!(tripled(&mut gpu, &spirv).unwrap(), [3, 6, 9, 12]);
+    assert_eq!(tripled(&mut gpu, spirv).unwrap(), [3, 6, 9, 12]);
     clean(&gpu);
 }
 

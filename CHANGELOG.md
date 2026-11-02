@@ -2,19 +2,47 @@
 
 ## Unreleased
 
+### Breaking
+
+- `seam-ash`: raw SPIR-V is `unsafe`. `ProgramKind::Compute`,
+  `CreateProgram::compute` and `DrawPipeline` take a `Spirv<'_>`, not
+  `&[u32]`. The safe way is `Shader` (new feature `naga`, on by default,
+  and part of `seam`'s `ash`): `Shader::from_wgsl` compiles WGSL and
+  `Shader::from_spirv` reads SPIR-V, naga validating either; a program
+  made from `shader.spirv()` is checked against the program and the
+  device (resources, push constants, workgroup size and memory, vertex
+  attributes, targets, the stages' interface, and what is bound each time
+  it runs), its specialization constants are set by naga, and naga writes
+  the SPIR-V the driver gets, every access bounds-checked. Anything else
+  (rust-gpu's modules, which naga does not read; binding arrays, combined
+  image samplers, buffer addresses) is `unsafe { Spirv::new_unchecked(words) }`,
+  whose `# Safety` says what the caller promises. Migration: `&spirv` from
+  naga's WGSL becomes `Shader::from_wgsl(src)?` and `shader.spirv()`;
+  other words become `unsafe { Spirv::new_unchecked(&words) }` with a
+  `SAFETY` comment. `DispatchIndirect::new` is `unsafe` (the counts the GPU
+  reads must be within `Limits::workgroups`), and its `buffer` and
+  `offset` are read with methods. `GpuFeatures::MEMORY_MODEL` says
+  whether a device runs modules declaring the Vulkan memory model, as
+  rust-gpu's do.
+
 ### Fixes
 
-- `seam-ash`: safe calls could reach Vulkan undefined behaviour. Shader
-  code is now checked before Vulkan sees it: it must be SPIR-V (magic,
-  version, header, and every instruction's length), and the named entry
-  point must exist for the stage's execution model; and a dispatch's
-  `groups` must be within `Limits::workgroups`. Both `Ash` and `SimGpu`
-  refuse a failure with `GpuError::Invalid`, through the same checks, so
-  the simulation refuses what the device would (and its indirect
-  dispatches check the counts as it runs, which `Ash` cannot). What stays
-  the caller's to get right (a module otherwise valid, shader resources
-  matching the program, workgroup sizes) is documented. Shader code `&[]`,
-  which examples passed to the simulation, is now refused.
+- `seam-ash`: safe calls could reach Vulkan undefined behaviour (see
+  Breaking for what is now `unsafe`). Every program's code, checked or
+  not, is checked before Vulkan sees it: it must be SPIR-V (magic,
+  version, header, and every instruction's length), the named entry point
+  must exist for the stage's execution model (and may not hold a NUL;
+  names in errors are quoted, unprintable bytes escaped), a compute
+  shader's workgroup size (literal, or from constants seam evaluates) must
+  be within `Limits::workgroup_size` and `Limits::workgroup_invocations`,
+  and the specialization constants a program sets must be 32-bit or
+  `bool` ones in the module (they were all given to Vulkan as 4 bytes);
+  and a dispatch's `groups` must be within `Limits::workgroups`. Both
+  `Ash` and `SimGpu` refuse a failure with `GpuError::Invalid`, through
+  the same checks, so the simulation refuses what the device would (and
+  its indirect dispatches check the counts as it runs, which `Ash`
+  cannot). Shader code `&[]`, which examples passed to the simulation, is
+  now refused.
 - `seam-test`: a deadlock on the deterministic runtime or threads names its
   schedule seed and how to replay it, as the testing guide said it did:
   `(schedule seed 7; replay with Threads::with_seed(sim, 7))`.

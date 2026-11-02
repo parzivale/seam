@@ -33,8 +33,13 @@ fn clean(gpu: &Ash) {
     );
 }
 
-/// SPIR-V for a WGSL module.
-fn wgsl(src: &str) -> Vec<u32> {
+/// WGSL, compiled and checked by naga: the safe way.
+fn wgsl(src: &str) -> Shader {
+    Shader::from_wgsl(src).expect("the WGSL compiles and validates")
+}
+
+/// WGSL as naga's SPIR-V words, to break (`bad_modules`).
+fn raw(src: &str) -> Vec<u32> {
     let module = naga::front::wgsl::parse_str(src).expect("the WGSL parses");
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -55,7 +60,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 /// The core under test: doubles numbers on the GPU. Generic over the
 /// handler, so the same function runs on `Ash` and on `SimGpu`.
-fn double<G>(gpu: &mut G, shader: &[u32], numbers: &[u32]) -> Result<Vec<u32>, GpuError>
+fn double<G>(gpu: &mut G, shader: Spirv<'_>, numbers: &[u32]) -> Result<Vec<u32>, GpuError>
 where
     G: Provide<CreateBuffer>
         + for<'a> Provide<CreateProgram<'a>>
@@ -88,7 +93,7 @@ fn compute_on_the_gpu_and_in_the_simulation() {
     let Some(mut gpu) = gpu() else { return };
     let shader = wgsl(DOUBLE);
     let numbers: Vec<u32> = (0..1000).collect();
-    let real = double(&mut gpu, &shader, &numbers).unwrap();
+    let real = double(&mut gpu, shader.spirv(), &numbers).unwrap();
     assert_eq!(real, numbers.iter().map(|n| n * 2).collect::<Vec<_>>());
     clean(&gpu);
 
@@ -102,7 +107,7 @@ fn compute_on_the_gpu_and_in_the_simulation() {
         );
         run.buffer(0).copy_from_slice(&doubled);
     });
-    assert_eq!(double(&mut sim, &shader, &numbers).unwrap(), real);
+    assert_eq!(double(&mut sim, shader.spirv(), &numbers).unwrap(), real);
     assert_eq!(sim.live(), 0, "every scope closed");
 }
 
@@ -112,8 +117,12 @@ fn the_async_form_awaits_the_same_work() {
     let shader = wgsl(DOUBLE);
     let out = block_on(async {
         let bytes = u32_bytes(&[5, 6, 7]);
-        let program =
-            CreateProgram::compute("double", &shader, "main", &[BindingKind::StorageBuffer]);
+        let program = CreateProgram::compute(
+            "double",
+            shader.spirv(),
+            "main",
+            &[BindingKind::StorageBuffer],
+        );
         gpu.clone()
             .acquire_async(program, async |gpu, program| {
                 gpu.clone()
@@ -159,7 +168,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     let n = 256u32;
     let size = u64::from(n) * 4;
-    let program = CreateProgram::compute("add", &add, "main", &[BindingKind::StorageBuffer])
+    let program = CreateProgram::compute("add", add.spirv(), "main", &[BindingKind::StorageBuffer])
         .push_constants(4);
     let result = gpu.acquire(program, |gpu, program| {
         gpu.acquire(CreateBuffer::new(size, BufferUsage::STORAGE), |gpu, a| {
@@ -209,7 +218,7 @@ fn drawing_into_an_image() {
     let Some(mut gpu) = gpu() else { return };
     let spirv = wgsl(TRIANGLE);
     let kind = ProgramKind::Draw(
-        DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm).vertices(
+        DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm).vertices(
             24,
             &[
                 VertexAttr {
@@ -290,7 +299,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     let pixels = gpu
         .acquire(
-            CreateProgram::compute("fill", &fill, "main", &[BindingKind::StorageImage]),
+            CreateProgram::compute("fill", fill.spirv(), "main", &[BindingKind::StorageImage]),
             |gpu, program| {
                 gpu.acquire(
                     CreateImage::new(4, 4, Format::Rgba8Unorm, ImageUsage::STORAGE),
@@ -363,8 +372,15 @@ void main() { color = texture(tex, uv); }",
         eprintln!("skipping: glslang is not installed");
         return;
     };
+    // SAFETY: glslang's SPIR-V for Vulkan, which naga does not read
+    // (combined image samplers). It declares one combined image sampler,
+    // at set 0, binding 0, as the program does, bound to a flat 2D image;
+    // it only samples it, and the fragment stage reads at location 0 the
+    // `vec2` the vertex stage writes there.
+    #[allow(unsafe_code)]
+    let (vs, fs) = unsafe { (Spirv::new_unchecked(&vs), Spirv::new_unchecked(&fs)) };
     let kind = ProgramKind::Draw(
-        DrawPipeline::new(&vs, "main", &fs, "main", Format::Rgba8Unorm)
+        DrawPipeline::new(vs, "main", fs, "main", Format::Rgba8Unorm)
             .blend(Blend::PremultipliedAlpha),
     );
     // A 2x2 texture, all half-transparent white, premultiplied.
@@ -489,10 +505,17 @@ void main() { out_color = color; }",
         eprintln!("skipping: glslang is not installed");
         return;
     };
+    // SAFETY: glslang's SPIR-V for Vulkan, which naga does not read
+    // (combined image samplers). The vertex stage declares one combined
+    // image sampler, at set 0, binding 0, as the program does, bound to a
+    // flat 2D image, and only samples it; the fragment stage reads at
+    // location 0 the flat `vec4` the vertex stage writes there.
+    #[allow(unsafe_code)]
+    let (vs, fs) = unsafe { (Spirv::new_unchecked(&vs), Spirv::new_unchecked(&fs)) };
     let kind = ProgramKind::Draw(DrawPipeline::new(
-        &vs,
+        vs,
         "main",
-        &fs,
+        fs,
         "main",
         Format::Rgba8Unorm,
     ));
@@ -541,9 +564,9 @@ fn vs(@builtin(vertex_index) i: u32) -> Out {
 fn fs(in: Out) -> @location(0) vec4<f32> { return in.color; }",
     );
     let kind = ProgramKind::Draw(DrawPipeline::new(
-        &shader,
+        shader.spirv(),
         "vs",
-        &shader,
+        shader.spirv(),
         "fs",
         Format::Rgba8Unorm,
     ));
@@ -582,7 +605,12 @@ fn fs(in: Out) -> @location(0) vec4<f32> { return in.color; }",
 fn destroying_in_flight_resources_waits_for_them() {
     let Some(mut gpu) = gpu() else { return };
     let shader = wgsl(DOUBLE);
-    let program = CreateProgram::compute("double", &shader, "main", &[BindingKind::StorageBuffer]);
+    let program = CreateProgram::compute(
+        "double",
+        shader.spirv(),
+        "main",
+        &[BindingKind::StorageBuffer],
+    );
     gpu.acquire(program, |gpu, program| {
         for _ in 0..20 {
             gpu.acquire(CreateBuffer::new(4096, BufferUsage::STORAGE), |gpu, buf| {
@@ -628,7 +656,12 @@ fn mistakes_fail_the_same_way_on_both() {
 fn submitting_without_waiting() {
     let Some(mut gpu) = gpu() else { return };
     let shader = wgsl(DOUBLE);
-    let program = CreateProgram::compute("double", &shader, "main", &[BindingKind::StorageBuffer]);
+    let program = CreateProgram::compute(
+        "double",
+        shader.spirv(),
+        "main",
+        &[BindingKind::StorageBuffer],
+    );
     let out = gpu
         .acquire(program, |gpu, program| {
             gpu.acquire(CreateBuffer::new(16, BufferUsage::STORAGE), |gpu, buf| {
@@ -678,7 +711,7 @@ fn any_spin_gives_the_same_results() {
         }) else {
             return;
         };
-        assert_eq!(double(&mut gpu, &shader, &[1, 2]).unwrap(), [2, 4]);
+        assert_eq!(double(&mut gpu, shader.spirv(), &[1, 2]).unwrap(), [2, 4]);
         let out = block_on(async {
             let mut gpu = gpu.clone();
             gpu.acquire_async(
@@ -716,7 +749,7 @@ fn tasks_on_tokio_share_one_device() {
                 tokio::spawn(async move {
                     let program = CreateProgram::compute(
                         "double",
-                        &shader,
+                        shader.spirv(),
                         "main",
                         &[BindingKind::StorageBuffer],
                     );
@@ -774,8 +807,12 @@ fn cancelled_downloads_free_their_staging() {
         .unwrap();
     let cancelled = runtime.block_on(async {
         let mut gpu = gpu.clone();
-        let program =
-            CreateProgram::compute("double", &shader, "main", &[BindingKind::StorageBuffer]);
+        let program = CreateProgram::compute(
+            "double",
+            shader.spirv(),
+            "main",
+            &[BindingKind::StorageBuffer],
+        );
         gpu.acquire_send(program, async |gpu, program| {
             gpu.acquire_send(
                 CreateBuffer::new(1 << 20, BufferUsage::STORAGE),
@@ -824,8 +861,12 @@ fn async_program_creation_and_abandoning_it() {
     runtime.block_on(async {
         for _ in 0..4 {
             let mut gpu = gpu.clone();
-            let program =
-                CreateProgram::compute("double", &shader, "main", &[BindingKind::StorageBuffer]);
+            let program = CreateProgram::compute(
+                "double",
+                shader.spirv(),
+                "main",
+                &[BindingKind::StorageBuffer],
+            );
             let create = gpu.acquire_send(program, async |_, _| Ok::<_, GpuError>(()));
             tokio::select! {
                 biased;
@@ -838,7 +879,7 @@ fn async_program_creation_and_abandoning_it() {
     // them the time.
     std::thread::sleep(Duration::from_millis(500));
     let mut gpu = gpu;
-    assert_eq!(double(&mut gpu, &shader, &[21]).unwrap(), [42]);
+    assert_eq!(double(&mut gpu, shader.spirv(), &[21]).unwrap(), [42]);
     clean(&gpu);
 }
 
@@ -855,13 +896,20 @@ fn bad_modules<G>(gpu: &mut G) -> Vec<String>
 where
     G: for<'a> Provide<CreateProgram<'a>>,
 {
-    let good = wgsl(NOTHING);
+    let good = raw(NOTHING);
     let mut swapped = good.clone();
     swapped[0] = swapped[0].swap_bytes();
     let mut version_2 = good.clone();
     version_2[1] = 0x0002_0000;
+    // The compute entry point renamed "\xffain": not UTF-8.
+    let mut odd_name = good.clone();
+    let at = odd_name
+        .iter()
+        .position(|&w| w == u32::from_le_bytes(*b"main"))
+        .expect("the name `main`");
+    odd_name[at] = u32::from_le_bytes([0xff, b'a', b'i', b'n']);
     let garbage = [0xdead_beef_u32; 8];
-    let computes: [(&[u32], &str); 7] = [
+    let computes: [(&[u32], &str); 9] = [
         (&[], "main"),
         (&garbage, "main"),
         (&swapped, "main"),
@@ -871,15 +919,29 @@ where
         // The first instruction (an `OpCapability`, two words), cut short.
         (&good[..6], "main"),
         (&good, "nope"),
+        (&good, "main\0"),
+        (&odd_name, "main"),
     ];
+    // SAFETY: each of these is refused by seam's checks, so none reaches
+    // a driver (and what `Spirv::new_unchecked` promises is of the
+    // modules that pass them).
+    #[allow(unsafe_code)]
+    let computes = computes.map(|(code, entry)| (unsafe { Spirv::new_unchecked(code) }, entry));
     let mut programs: Vec<CreateProgram<'_>> = computes
         .iter()
         .map(|&(code, entry)| CreateProgram::compute("bad", code, entry, &[]))
         .collect();
     // An entry point of the wrong execution model.
-    programs.push(CreateProgram::compute("bad", &good, "vs", &[]));
-    let draw = DrawPipeline::new(&good, "fs", &good, "fs", Format::Rgba8Unorm);
+    // SAFETY: as above.
+    #[allow(unsafe_code)]
+    let good = unsafe { Spirv::new_unchecked(&good) };
+    programs.push(CreateProgram::compute("bad", good, "vs", &[]));
+    let draw = DrawPipeline::new(good, "fs", good, "fs", Format::Rgba8Unorm);
     programs.push(CreateProgram::draw("bad", ProgramKind::Draw(draw), &[]));
+    // The same mistakes in naga-checked code.
+    let checked = wgsl(NOTHING);
+    programs.push(CreateProgram::compute("bad", checked.spirv(), "nope", &[]));
+    programs.push(CreateProgram::compute("bad", checked.spirv(), "vs", &[]));
     programs
         .into_iter()
         .map(|op| match gpu.acquire(op, |_, _| Ok::<_, GpuError>(())) {
@@ -893,15 +955,19 @@ where
 fn modules_that_are_not_spirv_or_lack_their_entry_are_refused() {
     let sim = bad_modules(&mut SimGpu::new());
     let want = [
-        "has no SPIR-V",
+        "there is no SPIR-V",
         "is not SPIR-V (it starts 0xdeadbeef",
         "in the other byte order",
         "is not 1.0 to 1.6",
         "ends inside its header",
         "truncated or malformed (an instruction at word 5 claims 2 words, and 1 remain)",
-        "no GLCompute entry point `nope`",
-        "no GLCompute entry point `vs` (it has: `main` (GLCompute), `vs` (Vertex), `fs` (Fragment))",
-        "no Vertex entry point `fs`",
+        "no GLCompute entry point \"nope\"",
+        "entry point \"main\\0\" holds a NUL byte",
+        "no GLCompute entry point \"main\" (it has: \"\\xffain\" (GLCompute), \"vs\" (Vertex), \"fs\" (Fragment))",
+        "no GLCompute entry point \"vs\" (it has: \"main\" (GLCompute), \"vs\" (Vertex), \"fs\" (Fragment))",
+        "no Vertex entry point \"fs\"",
+        "no GLCompute entry point \"nope\" (it has: \"main\" (Compute), \"vs\" (Vertex), \"fs\" (Fragment))",
+        "no GLCompute entry point \"vs\"",
     ];
     assert_eq!(sim.len(), want.len(), "{sim:#?}");
     for (got, want) in sim.iter().zip(want) {
@@ -920,7 +986,7 @@ where
 {
     let max = gpu.inspect(DeviceInfo).limits.workgroups;
     let code = wgsl(NOTHING);
-    let program = CreateProgram::compute("nothing", &code, "main", &[]);
+    let program = CreateProgram::compute("nothing", code.spirv(), "main", &[]);
     gpu.acquire(program, |gpu, p| {
         let mut errors = Vec::new();
         for axis in 0..3 {

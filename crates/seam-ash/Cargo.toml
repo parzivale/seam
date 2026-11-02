@@ -17,6 +17,8 @@ raw-window-handle = { workspace = true }
 # `loaded`: the Vulkan loader is opened at run time, so building needs no
 # Vulkan SDK.
 ash = { workspace = true, features = ["std", "loaded", "debug"], optional = true }
+# `naga`: shader code checked before it reaches a driver (`Shader`).
+naga = { workspace = true, features = ["spv-in", "wgsl-in", "spv-out"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Waiting on a dmabuf's implicit fences (`poll`), and its size.
@@ -34,9 +36,12 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 rustix = { workspace = true, features = ["std", "fs"] }
 
 [features]
-default = ["ash"]
+default = ["ash", "naga"]
 # `Ash`: real Vulkan, through ash.
 ash = ["dep:ash", "dep:rustix"]
+# `Shader`: WGSL and SPIR-V checked by naga, the safe way to make a
+# program. Without it, shader code is only `unsafe { Spirv::new_unchecked }`.
+naga = ["dep:naga"]
 
 [package.metadata.docs.rs]
 all-features = true

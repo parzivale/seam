@@ -9,6 +9,12 @@
 //! the program's label, does the work), but checks it as `Ash` does, so
 //! it must be a real module with the `double` entry point.
 //!
+//! naga, which checks WGSL and SPIR-V for `seam::ash::Shader` (the safe
+//! way to make a program), does not read rust-gpu's modules, so this one
+//! is given with the unsafe `Spirv::new_unchecked`: its `SAFETY` comments
+//! say why it holds. rust-gpu's modules declare the Vulkan memory model,
+//! so it runs only on a device that has it.
+//!
 //! The code needs `seam`'s feature `ash` alone (`seam::ash` includes
 //! `SimGpu`); the example's required features add `std` and `test`.
 //!
@@ -22,12 +28,12 @@ use seam_ash_shaders as shaders;
 use shaders::spirv_std::glam::UVec3;
 
 /// The shader's SPIR-V, as rust-gpu wrote it.
-fn spirv() -> Vec<u32> {
+fn words() -> Vec<u32> {
     bytes_u32(include_bytes!("../../seam-ash/shaders/shaders.spv"))
 }
 
 /// The core: doubles `numbers` on the GPU.
-fn double<G>(gpu: &mut G, spirv: &[u32], numbers: &[u32]) -> Result<Vec<u32>, GpuError>
+fn double<G>(gpu: &mut G, spirv: Spirv<'_>, numbers: &[u32]) -> Result<Vec<u32>, GpuError>
 where
     G: Provide<CreateBuffer>
         + for<'a> Provide<CreateProgram<'a>>
@@ -70,17 +76,52 @@ fn simulated() -> SimGpu {
     gpu
 }
 
-/// The edge: Vulkan if there is a device, the simulation if not.
+/// What the shader needs of a device, past what rust-gpu's `spirv-val`
+/// run made sure of (that it is valid SPIR-V): the Vulkan memory model it
+/// declares, and that its resources and workgroup size fit the program.
+///
+/// # Safety
+///
+/// `words` are [`words`], and `gpu` runs them only if it has the Vulkan
+/// memory model, or runs no code (`SimGpu`).
+#[allow(unsafe_code)]
+unsafe fn shader(words: &[u32]) -> Spirv<'_> {
+    // SAFETY: rust-gpu's output, which `spirv-builder` runs `spirv-val`
+    // on: valid SPIR-V for Vulkan, needing `Shader` and the Vulkan memory
+    // model, which the caller promises the device has. Its one resource
+    // is a storage buffer at set 0, binding 0, as `double` declares it,
+    // read and written within its length; its workgroups are 64
+    // invocations, within every device's limits.
+    unsafe { Spirv::new_unchecked(words) }
+}
+
+/// The edge: Vulkan if there is a device with what the shader needs, the
+/// simulation if not.
 fn main() -> Result<(), GpuError> {
     let numbers: Vec<u32> = (1..=10).collect();
+    let words = words();
     let doubled = match Ash::new() {
-        Ok(mut gpu) => {
+        Ok(mut gpu)
+            if gpu
+                .inspect(DeviceInfo)
+                .features
+                .contains(GpuFeatures::MEMORY_MODEL) =>
+        {
             println!("on {}", gpu.inspect(DeviceInfo).name);
-            double(&mut gpu, &spirv(), &numbers)?
+            // SAFETY: the device has the Vulkan memory model.
+            #[allow(unsafe_code)]
+            let spirv = unsafe { shader(&words) };
+            double(&mut gpu, spirv, &numbers)?
         }
-        Err(e) => {
-            println!("no Vulkan device ({e}); in the simulation");
-            double(&mut simulated(), &spirv(), &numbers)?
+        found => {
+            match found {
+                Ok(_) => println!("this device lacks the Vulkan memory model; in the simulation"),
+                Err(e) => println!("no Vulkan device ({e}); in the simulation"),
+            }
+            // SAFETY: the simulation runs no code.
+            #[allow(unsafe_code)]
+            let spirv = unsafe { shader(&words) };
+            double(&mut simulated(), spirv, &numbers)?
         }
     };
     println!("{numbers:?}\n-> {doubled:?}");
@@ -95,7 +136,11 @@ mod tests {
     #[test]
     fn the_shader_doubles_in_the_simulation() {
         let numbers: Vec<u32> = (0..200).collect();
-        let doubled = double(&mut simulated(), &spirv(), &numbers).unwrap();
+        let words = words();
+        // SAFETY: the simulation runs no code.
+        #[allow(unsafe_code)]
+        let spirv = unsafe { shader(&words) };
+        let doubled = double(&mut simulated(), spirv, &numbers).unwrap();
         assert_eq!(doubled, numbers.iter().map(|n| n * 2).collect::<Vec<_>>());
     }
 }

@@ -29,16 +29,9 @@ fn clean(gpu: &Ash) {
     );
 }
 
-fn wgsl(src: &str) -> Vec<u32> {
-    let module = naga::front::wgsl::parse_str(src).expect("the WGSL parses");
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .expect("the WGSL validates");
-    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
-        .expect("SPIR-V")
+/// WGSL, compiled and checked by naga: the safe way.
+fn wgsl(src: &str) -> Shader {
+    Shader::from_wgsl(src).expect("the WGSL compiles and validates")
 }
 
 const NOTHING: &str = "
@@ -52,7 +45,7 @@ const FORMAT: Format = Format::Bgra8Unorm;
 /// is shown; then the window resized, and one more.
 fn frames<G>(
     gpu: &mut G,
-    spirv: &[u32],
+    spirv: Spirv<'_>,
     resized: &mut dyn FnMut(&G, Swapchain),
 ) -> Result<Vec<Vec<u8>>, GpuError>
 where
@@ -120,7 +113,7 @@ fn want() -> Vec<Vec<u8>> {
 fn frames_are_drawn_and_presented() {
     let spirv = wgsl(NOTHING);
     let sim = SimGpu::new();
-    let seen = frames(&mut sim.clone(), &spirv, &mut |sim, chain| {
+    let seen = frames(&mut sim.clone(), spirv.spirv(), &mut |sim, chain| {
         sim.resize_window(chain, 2, 2);
     })
     .unwrap();
@@ -139,7 +132,7 @@ fn frames_are_drawn_and_presented() {
     assert_eq!(sim.live(), 0, "every scope closed");
 
     let Some(mut gpu) = gpu() else { return };
-    match frames(&mut gpu, &spirv, &mut |_, _| {}) {
+    match frames(&mut gpu, spirv.spirv(), &mut |_, _| {}) {
         Err(GpuError::Unsupported(why)) => eprintln!("skipping: {why}"),
         seen => assert_eq!(seen.unwrap(), want()),
     }
@@ -150,7 +143,7 @@ fn frames_are_drawn_and_presented() {
 fn the_simulated_window_keeps_what_it_was_shown() {
     let sim = SimGpu::new();
     let spirv = wgsl(NOTHING);
-    let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", FORMAT);
+    let pipeline = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", FORMAT);
     let program = CreateProgram::draw("nothing", ProgramKind::Draw(pipeline), &[]);
     let shown = sim
         .clone()
@@ -171,7 +164,7 @@ fn the_simulated_window_keeps_what_it_was_shown() {
     assert_eq!(shown, [vec![0, 0, 255, 255], vec![255, 0, 0, 255]]);
 }
 
-fn mistakes<G>(gpu: &mut G, spirv: &[u32]) -> Vec<String>
+fn mistakes<G>(gpu: &mut G, spirv: Spirv<'_>) -> Vec<String>
 where
     G: Provide<CreateSwapchain>
         + for<'a> Provide<CreateProgram<'a>>
@@ -232,10 +225,10 @@ where
 #[test]
 fn mistakes_fail_the_same_way_on_both() {
     let spirv = wgsl(NOTHING);
-    let sim = mistakes(&mut SimGpu::new(), &spirv);
+    let sim = mistakes(&mut SimGpu::new(), spirv.spirv());
     assert_eq!(sim.len(), 7, "{sim:#?}");
     let Some(mut gpu) = gpu() else { return };
-    let real = mistakes(&mut gpu, &spirv);
+    let real = mistakes(&mut gpu, spirv.spirv());
     if real.len() == 3 {
         eprintln!("skipping: {}", real[2]);
         return;

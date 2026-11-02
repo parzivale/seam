@@ -6,10 +6,11 @@
 //! - Every operation is checked first (`validate`), so no call gets a
 //!   destroyed handle, an out-of-range region, or a binding its layout
 //!   does not declare, a shader module that is not SPIR-V or lacks its
-//!   entry point, or more workgroups than the device dispatches. (That the
-//!   SPIR-V is otherwise valid, and that its resources match the
-//!   program's bindings, stays the caller's promise: see
-//!   `Dev::shader`.)
+//!   entry point, a workgroup too large, or more workgroups than the
+//!   device dispatches. A `Shader`'s code is checked through and through
+//!   (`shader::prepare`); code from `Spirv::new_unchecked`, and the counts
+//!   of a `DispatchIndirect`, are the promises of the unsafe calls that
+//!   made them: see `Dev::shader`.
 //! - All state is behind one mutex, so Vulkan's externally synchronized
 //!   objects (the queue, the command pool, descriptor pools) are only ever
 //!   used by one thread at a time. The waits happen outside the lock.
@@ -413,6 +414,8 @@ struct Features {
     addresses: bool,
     /// Occlusion queries that count.
     precise_occlusion: bool,
+    /// The Vulkan memory model.
+    memory_model: bool,
 }
 
 impl Features {
@@ -427,6 +430,7 @@ impl Features {
             (self.timestamps, GpuFeatures::TIMESTAMPS),
             (self.addresses, GpuFeatures::ADDRESSES),
             (self.precise_occlusion, GpuFeatures::PRECISE_OCCLUSION),
+            (self.memory_model, GpuFeatures::MEMORY_MODEL),
         ] {
             if on {
                 f = f | flag;
@@ -980,6 +984,7 @@ impl Dev {
             timestamps: timestamp_bits > 0 && props.limits.timestamp_period > 0.0,
             addresses: has12.buffer_device_address == vk::TRUE,
             precise_occlusion: has10.occlusion_query_precise == vk::TRUE,
+            memory_model: has12.vulkan_memory_model == vk::TRUE,
         };
         let f10 = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(features.fill_mode_non_solid)
@@ -2137,41 +2142,38 @@ impl Dev {
         Ok(Image(id))
     }
 
-    fn shader(
-        device: &ash::Device,
-        spirv: &[u32],
-        label: &str,
-    ) -> Result<vk::ShaderModule, GpuError> {
-        // `validate::create_program` has checked this on every path here
-        // already; again, so that no path can skip it.
-        validate::module(spirv, label)?;
-        let info = vk::ShaderModuleCreateInfo::default().code(spirv);
-        // SAFETY: `validate::module` has checked what seam can of the
-        // module without a full SPIR-V validator: it is not empty, starts
-        // with the SPIR-V magic number in host order, names a version
-        // Vulkan 1.3 takes (1.0 to 1.6) and a reserved schema word of 0,
-        // and its instructions' word counts tile the code exactly. And
-        // `validate::create_program` has checked that it declares, with an
-        // `OpEntryPoint` of the stage's execution model, the entry point
-        // the pipeline will name. The rest is the caller's promise, as the
-        // crate docs say, since Vulkan does not promise to reject a module
-        // that breaks it: that the module is otherwise valid SPIR-V for
-        // Vulkan (what `spirv-val --target-env vulkan1.3` accepts), needs
-        // only capabilities the device has, and declares only resources
-        // (sets, bindings, descriptor types, push constants) and a
-        // workgroup size that the program's layout and the device's
-        // limits cover.
+    /// A shader module from one stage's code, as `validate::create_program`
+    /// readied it: no other code reaches here.
+    fn shader(device: &ash::Device, code: &[u32]) -> Result<vk::ShaderModule, GpuError> {
+        let info = vk::ShaderModuleCreateInfo::default().code(code);
+        // SAFETY: `validate::create_program` made these words, and checked
+        // what seam checks of every module: it is not empty, starts with
+        // the SPIR-V magic number in host order, names a version Vulkan 1.3
+        // takes and a reserved schema word of 0, its instructions' word
+        // counts tile the code exactly, it declares the entry point the
+        // pipeline names (of the stage's execution model), its workgroup
+        // size is within the device's limits where seam can evaluate it,
+        // and the specialization constants set are 32-bit or bool ones.
+        // The words are then either naga's, written from a module naga
+        // validated (`Shader`), with every capability and extension they
+        // declare one every Vulkan 1.3 device has, its resources, push
+        // constants, workgroup size and memory, and interface checked
+        // against the program and the device, and its accesses bounds
+        // checked; or a caller's, who promised the rest by calling the
+        // unsafe `Spirv::new_unchecked` (its `# Safety` says what).
         unsafe { device.create_shader_module(&info, None) }.map_err(vk_error)
     }
 
     /// Builds a program's Vulkan objects: no lock needed, since it touches
-    /// only the device, which Vulkan lets any thread use.
+    /// only the device, which Vulkan lets any thread use. Its shaders are
+    /// what `validate::create_program` makes of `op`'s code.
     fn build_program(
         device: &ash::Device,
         features: Features,
         op: &CreateProgram<'_>,
+        limits: &Limits,
     ) -> Result<(ResInfo, Kind), GpuError> {
-        validate::create_program(op)?;
+        let code = validate::create_program(op, limits)?;
         let set_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = op
             .bindings
             .iter()
@@ -2211,7 +2213,7 @@ impl Dev {
                 }
             }
         };
-        let built = Self::pipeline(device, features, op, layout);
+        let built = Self::pipeline(device, features, op, &code.stages, layout);
         let (pipeline, compute) = match built {
             Ok(p) => p,
             Err(e) => {
@@ -2231,6 +2233,7 @@ impl Dev {
                 slots,
                 push_constants: op.push_constants,
                 constants: op.constants.to_vec(),
+                needs: code.needs,
                 draw: match &op.kind {
                     ProgramKind::Draw(p) => Some(DrawInfo::of(p)),
                     ProgramKind::Compute { .. } => None,
@@ -2248,14 +2251,11 @@ impl Dev {
         device: &ash::Device,
         features: Features,
         op: &CreateProgram<'_>,
+        code: &[validate::StageCode<'_>],
         layout: vk::PipelineLayout,
     ) -> Result<(vk::Pipeline, bool), GpuError> {
-        let bad_entry = || {
-            crate::invalid(format!(
-                "program `{}`: an entry point holds a NUL byte",
-                op.label
-            ))
-        };
+        // `validate::create_program` refuses an entry point with a NUL.
+        let name = |entry: &str| CString::new(entry).expect("no NUL: validate::create_program");
         let entries: Vec<vk::SpecializationMapEntry> = (0u32..)
             .zip(op.constants)
             .map(|(i, c)| vk::SpecializationMapEntry {
@@ -2272,10 +2272,14 @@ impl Dev {
         let spec = vk::SpecializationInfo::default()
             .map_entries(&entries)
             .data(&data);
-        match op.kind {
-            ProgramKind::Compute { spirv, entry } => {
-                let module = Self::shader(device, spirv, op.label)?;
-                let name = CString::new(entry).map_err(|_| bad_entry())?;
+        // A checked shader's constants are set in its words already.
+        let unspecialized = vk::SpecializationInfo::default();
+        let spec_of = |s: &validate::StageCode<'_>| if s.specialize { spec } else { unspecialized };
+        match (op.kind, code) {
+            (ProgramKind::Compute { entry, .. }, [code]) => {
+                let module = Self::shader(device, &code.words)?;
+                let name = name(entry);
+                let spec = spec_of(code);
                 let stage = vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
@@ -2294,7 +2298,7 @@ impl Dev {
                 let pipeline = made.map_err(|(_, e)| vk_error(e))?[0];
                 Ok((pipeline, true))
             }
-            ProgramKind::Draw(p) => {
+            (ProgramKind::Draw(p), [vcode, fcode]) => {
                 if p.raster.polygon != PolygonMode::Fill && !features.fill_mode_non_solid {
                     return Err(GpuError::Unsupported(format!(
                         "program `{}`: this device draws only filled polygons",
@@ -2312,8 +2316,8 @@ impl Dev {
                         op.label
                     )));
                 }
-                let vs = Self::shader(device, p.vertex, op.label)?;
-                let fs = match Self::shader(device, p.fragment, op.label) {
+                let vs = Self::shader(device, &vcode.words)?;
+                let fs = match Self::shader(device, &fcode.words) {
                     Ok(m) => m,
                     Err(e) => {
                         // SAFETY: unused.
@@ -2328,23 +2332,19 @@ impl Dev {
                         device.destroy_shader_module(fs, None);
                     }
                 };
-                let (Ok(vname), Ok(fname)) =
-                    (CString::new(p.vertex_entry), CString::new(p.fragment_entry))
-                else {
-                    destroy_modules();
-                    return Err(bad_entry());
-                };
+                let (vname, fname) = (name(p.vertex_entry), name(p.fragment_entry));
+                let (vspec, fspec) = (spec_of(vcode), spec_of(fcode));
                 let stages = [
                     vk::PipelineShaderStageCreateInfo::default()
                         .stage(vk::ShaderStageFlags::VERTEX)
                         .module(vs)
                         .name(&vname)
-                        .specialization_info(&spec),
+                        .specialization_info(&vspec),
                     vk::PipelineShaderStageCreateInfo::default()
                         .stage(vk::ShaderStageFlags::FRAGMENT)
                         .module(fs)
                         .name(&fname)
-                        .specialization_info(&spec),
+                        .specialization_info(&fspec),
                 ];
                 let mut vbinds = Vec::new();
                 let mut vattrs = Vec::new();
@@ -2472,6 +2472,7 @@ impl Dev {
                 let pipeline = made.map_err(|(_, e)| vk_error(e))?[0];
                 Ok((pipeline, false))
             }
+            _ => unreachable!("validate::create_program readies a stage per shader"),
         }
     }
 
@@ -3798,8 +3799,11 @@ now! {
 /// Compiles on the calling thread, outside the lock.
 impl Perform<Opening<CreateProgram<'_>>> for Ash {
     fn perform(&mut self, Opening(op, _): Opening<CreateProgram<'_>>) -> Result<Program, GpuError> {
-        let features = self.dev().features;
-        let built = Dev::build_program(&self.shared.device, features, &op)?;
+        let (features, limits) = {
+            let dev = self.dev();
+            (dev.features, dev.limits)
+        };
+        let built = Dev::build_program(&self.shared.device, features, &op, &limits)?;
         Ok(self.dev().add_program(built))
     }
 }
@@ -3807,7 +3811,7 @@ impl Perform<Opening<CreateProgram<'_>>> for Ash {
 /// A program's description, owned, for compiling on another thread.
 struct ProgramSpec {
     label: String,
-    compute: Option<(Vec<u32>, String)>,
+    compute: Option<(OwnedCode, String)>,
     draw: Option<DrawSpec>,
     bindings: Vec<BindingKind>,
     push_constants: u32,
@@ -3815,10 +3819,37 @@ struct ProgramSpec {
     constants: Vec<crate::Constant>,
 }
 
+/// A stage's code, owned: the same words or `Shader`, so the same checks
+/// and promises apply to it.
+enum OwnedCode {
+    Unchecked(Vec<u32>),
+    #[cfg(feature = "naga")]
+    Checked(Box<crate::Shader>),
+}
+
+impl OwnedCode {
+    fn of(code: crate::Spirv<'_>) -> Self {
+        match code.0 {
+            crate::shader::Code::Unchecked(words) => Self::Unchecked(words.to_vec()),
+            #[cfg(feature = "naga")]
+            crate::shader::Code::Checked(shader) => Self::Checked(Box::new(shader.clone())),
+        }
+    }
+
+    fn code(&self) -> crate::Spirv<'_> {
+        crate::Spirv(match self {
+            // The words the caller promised of, unchanged.
+            Self::Unchecked(words) => crate::shader::Code::Unchecked(words),
+            #[cfg(feature = "naga")]
+            Self::Checked(shader) => crate::shader::Code::Checked(shader),
+        })
+    }
+}
+
 struct DrawSpec {
-    vertex: Vec<u32>,
+    vertex: OwnedCode,
     vertex_entry: String,
-    fragment: Vec<u32>,
+    fragment: OwnedCode,
     fragment_entry: String,
     /// Each vertex buffer's attributes; the layouts borrow them back.
     attrs: [Vec<crate::VertexAttr>; crate::MAX_VERTEX_BUFFERS],
@@ -3829,12 +3860,15 @@ struct DrawSpec {
 impl ProgramSpec {
     fn of(op: &CreateProgram<'_>) -> Self {
         let (compute, draw) = match op.kind {
-            ProgramKind::Compute { spirv, entry } => (Some((spirv.to_vec(), entry.into())), None),
+            ProgramKind::Compute { spirv, entry } => {
+                (Some((OwnedCode::of(spirv), entry.into())), None)
+            }
             ProgramKind::Draw(p) => {
                 let attrs = p
                     .vertex_buffers
                     .map(|v| v.map_or(Vec::new(), |v| v.attrs.to_vec()));
-                let mut pipeline = crate::DrawPipeline::new(&[], "", &[], "", Format::Rgba8Unorm);
+                let none = crate::Spirv::placeholder();
+                let mut pipeline = crate::DrawPipeline::new(none, "", none, "", Format::Rgba8Unorm);
                 pipeline.targets = p.targets;
                 pipeline.depth = p.depth;
                 pipeline.raster = p.raster;
@@ -3849,9 +3883,9 @@ impl ProgramSpec {
                 (
                     None,
                     Some(DrawSpec {
-                        vertex: p.vertex.to_vec(),
+                        vertex: OwnedCode::of(p.vertex),
                         vertex_entry: p.vertex_entry.into(),
-                        fragment: p.fragment.to_vec(),
+                        fragment: OwnedCode::of(p.fragment),
                         fragment_entry: p.fragment_entry.into(),
                         attrs,
                         pipeline,
@@ -3872,12 +3906,15 @@ impl ProgramSpec {
 
     fn op(&self) -> CreateProgram<'_> {
         let kind = match (&self.compute, &self.draw) {
-            (Some((spirv, entry)), _) => ProgramKind::Compute { spirv, entry },
+            (Some((spirv, entry)), _) => ProgramKind::Compute {
+                spirv: spirv.code(),
+                entry,
+            },
             (_, Some(d)) => {
                 let mut p: crate::DrawPipeline<'_> = d.pipeline;
-                p.vertex = &d.vertex;
+                p.vertex = d.vertex.code();
                 p.vertex_entry = &d.vertex_entry;
-                p.fragment = &d.fragment;
+                p.fragment = d.fragment.code();
                 p.fragment_entry = &d.fragment_entry;
                 for (layout, attrs) in p.vertex_buffers.iter_mut().zip(&d.attrs) {
                     if let Some(layout) = layout {
@@ -3959,9 +3996,11 @@ impl Ash {
     /// Compiles `op` on a thread of its own (shaders take a while to
     /// compile), so an executor's thread is never blocked by it.
     async fn create_program_async(&self, op: &CreateProgram<'_>) -> Result<Program, GpuError> {
-        validate::create_program(op)?;
         let spec = ProgramSpec::of(op);
-        let features = self.dev().features;
+        let (features, limits) = {
+            let dev = self.dev();
+            (dev.features, dev.limits)
+        };
         let compiling = Arc::new(Compiling::default());
         let device = self.shared.device.clone();
         let theirs = (Arc::clone(&compiling), device.clone());
@@ -3970,7 +4009,7 @@ impl Ash {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let (compiling, device) = theirs;
-                let built = Dev::build_program(&device, features, &spec.op());
+                let built = Dev::build_program(&device, features, &spec.op(), &limits);
                 let mut state = compiling
                     .state
                     .lock()

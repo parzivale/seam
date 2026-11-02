@@ -29,16 +29,9 @@ fn clean(gpu: &Ash) {
     );
 }
 
-fn wgsl(src: &str) -> Vec<u32> {
-    let module = naga::front::wgsl::parse_str(src).expect("the WGSL parses");
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .expect("the WGSL validates");
-    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
-        .expect("SPIR-V")
+/// WGSL, compiled and checked by naga: the safe way.
+fn wgsl(src: &str) -> Shader {
+    Shader::from_wgsl(src).expect("the WGSL compiles and validates")
 }
 
 /// A full-screen triangle at `depth`, filled with `color`, both pushed.
@@ -139,7 +132,7 @@ fn download<G: for<'a> Perform<DownloadImage<'a>>>(
 fn nearer_fragments_win_the_depth_test() {
     let Some(mut gpu) = gpu() else { return };
     let spirv = wgsl(FLAT);
-    let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm)
+    let pipeline = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm)
         .depth(DepthState::new(Format::D32Float));
     let program = CreateProgram::draw("flat", ProgramKind::Draw(pipeline), &[]).push_constants(32);
     let (pixels, depths) = gpu
@@ -193,7 +186,7 @@ struct O { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
         VertexAttr::new(1, 0, AttrFormat::F32),
         VertexAttr::new(2, 4, AttrFormat::F32x4),
     ];
-    let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm)
+    let pipeline = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm)
         .vertex_buffer(0, VertexLayout::new(8, &per_vertex))
         .vertex_buffer(1, VertexLayout::new(20, &per_instance).per_instance());
     // A quad over the left half; the second instance moves it right.
@@ -244,10 +237,11 @@ struct O { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> }
 @fragment fn fs() -> O { return O(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.5, 0.0, 0.5)); }
 ",
     );
-    let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm).target(
-        1,
-        Some(ColorTarget::new(Format::Rgba8Unorm).blend(Blend::Additive)),
-    );
+    let pipeline = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm)
+        .target(
+            1,
+            Some(ColorTarget::new(Format::Rgba8Unorm).blend(Blend::Additive)),
+        );
     let program = CreateProgram::draw("two", ProgramKind::Draw(pipeline), &[]);
     let (a, b) = gpu
         .acquire(program, |gpu, program| {
@@ -279,7 +273,8 @@ fn multisampled_edges_resolve_to_partial_coverage() {
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
 ",
     );
-    let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm).samples(4);
+    let pipeline =
+        DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm).samples(4);
     let program = CreateProgram::draw("half", ProgramKind::Draw(pipeline), &[]);
     let pixels = gpu
         .acquire(program, |gpu, program| {
@@ -316,7 +311,7 @@ fn stencil_masks_a_draw_to_a_scissored_rectangle() {
     let Some(mut gpu) = gpu() else { return };
     let spirv = wgsl(FLAT);
     let format = Format::D32FloatS8Uint;
-    let mark = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm)
+    let mark = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm)
         .target(
             0,
             Some(ColorTarget::new(Format::Rgba8Unorm).write(ColorMask::NONE)),
@@ -327,12 +322,13 @@ fn stencil_masks_a_draw_to_a_scissored_rectangle() {
                 .write(false)
                 .stencil(StencilFace::new(Compare::Always, StencilOp::Replace)),
         );
-    let fill = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm).depth(
-        DepthState::new(format)
-            .compare(Compare::Always)
-            .write(false)
-            .stencil(StencilFace::new(Compare::Equal, StencilOp::Keep)),
-    );
+    let fill = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm)
+        .depth(
+            DepthState::new(format)
+                .compare(Compare::Always)
+                .write(false)
+                .stencil(StencilFace::new(Compare::Equal, StencilOp::Keep)),
+        );
     let mark = CreateProgram::draw("mark", ProgramKind::Draw(mark), &[]).push_constants(32);
     let fill = CreateProgram::draw("fill", ProgramKind::Draw(fill), &[]).push_constants(32);
     let pixels = gpu
@@ -389,8 +385,8 @@ fn viewports_and_lines() {
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 1.0, 1.0); }
 ",
     );
-    let tri = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::Rgba8Unorm);
-    let line = DrawPipeline::new(&lines, "vs", &lines, "fs", Format::Rgba8Unorm)
+    let tri = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::Rgba8Unorm);
+    let line = DrawPipeline::new(lines.spirv(), "vs", lines.spirv(), "fs", Format::Rgba8Unorm)
         .topology(Topology::LineList);
     let tri = CreateProgram::draw("tri", ProgramKind::Draw(tri), &[]).push_constants(32);
     let line = CreateProgram::draw("line", ProgramKind::Draw(line), &[]);
@@ -433,7 +429,7 @@ fn integer_targets_hold_integers() {
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) u32 { return u32(p.x) + 100u; }
 ",
     );
-    let pipeline = DrawPipeline::new(&spirv, "vs", &spirv, "fs", Format::R32Uint);
+    let pipeline = DrawPipeline::new(spirv.spirv(), "vs", spirv.spirv(), "fs", Format::R32Uint);
     let program = CreateProgram::draw("ids", ProgramKind::Draw(pipeline), &[]);
     let ids = gpu
         .acquire(program, |gpu, program| {
@@ -449,7 +445,7 @@ fn integer_targets_hold_integers() {
 
 /// Mistakes in programs and draws: each fails, with the same error from
 /// both handlers.
-fn mistakes<G>(gpu: &mut G, spirv: &[u32]) -> Vec<String>
+fn mistakes<G>(gpu: &mut G, spirv: Spirv<'_>) -> Vec<String>
 where
     G: Provide<CreateImage>
         + Provide<CreateBuffer>
@@ -560,9 +556,9 @@ var<immediate> c: vec4<f32>;
 @fragment fn fs() -> @location(0) vec4<f32> { return c; }
 ",
     );
-    let sim = mistakes(&mut SimGpu::new(), &spirv);
+    let sim = mistakes(&mut SimGpu::new(), spirv.spirv());
     assert_eq!(sim.len(), 14, "{sim:#?}");
     let Some(mut gpu) = gpu() else { return };
-    assert_eq!(mistakes(&mut gpu, &spirv), sim);
+    assert_eq!(mistakes(&mut gpu, spirv.spirv()), sim);
     clean(&gpu);
 }

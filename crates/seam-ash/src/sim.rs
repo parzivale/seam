@@ -651,11 +651,11 @@ impl Lookup for State {
 /// A simulated GPU: buffers and images are bytes in memory, uploads,
 /// copies and downloads move them, and every operation is checked by the
 /// same code [`Ash`] checks it with: resources, ranges, usages, binding
-/// kinds, a program's SPIR-V header, instruction stream and entry point,
-/// and a dispatch's workgroups against [`Limits::MINIMUM`], its limits
-/// (and, which `Ash` cannot, an indirect dispatch's counts). As with
-/// `Ash`, nothing checks that the SPIR-V is otherwise valid, or that its
-/// resources match the program's bindings: see the crate's
+/// kinds, a program's code (a [`Shader`](crate::Shader)'s through and
+/// through, a [`Spirv::new_unchecked`](crate::Spirv::new_unchecked)'s
+/// header, instruction stream, entry point and workgroup size), and a
+/// dispatch's workgroups against [`Limits::MINIMUM`], its limits (and,
+/// which `Ash` cannot, an indirect dispatch's counts): see the crate's
 /// [What is checked](crate#what-is-checked).
 ///
 /// It never executes SPIR-V. A program runs by the CPU function given for
@@ -1136,7 +1136,7 @@ impl Perform<BufferAddress> for SimGpu {
 
 impl Perform<Opening<CreateProgram<'_>>> for SimGpu {
     fn perform(&mut self, Opening(op, _): Opening<CreateProgram<'_>>) -> Result<Program, GpuError> {
-        validate::create_program(&op)?;
+        let code = validate::create_program(&op, &Limits::MINIMUM)?;
         let (compute, draw) = match &op.kind {
             ProgramKind::Compute { .. } => (true, None),
             ProgramKind::Draw(p) => (false, Some(DrawInfo::of(p))),
@@ -1150,6 +1150,7 @@ impl Perform<Opening<CreateProgram<'_>>> for SimGpu {
             slots,
             push_constants: op.push_constants,
             constants: op.constants.to_vec(),
+            needs: code.needs,
             draw,
         };
         let id = state.add(info, 0);

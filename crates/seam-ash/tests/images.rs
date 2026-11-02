@@ -29,16 +29,9 @@ fn clean(gpu: &Ash) {
     );
 }
 
-fn wgsl(src: &str) -> Vec<u32> {
-    let module = naga::front::wgsl::parse_str(src).expect("the WGSL parses");
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .expect("the WGSL validates");
-    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
-        .expect("SPIR-V")
+/// WGSL, compiled and checked by naga: the safe way.
+fn wgsl(src: &str) -> Shader {
+    Shader::from_wgsl(src).expect("the WGSL compiles and validates")
 }
 
 /// What runs with the images opened for it.
@@ -369,7 +362,7 @@ fn main() {
     out[9] = textureLoad(volume, vec3<u32>(1u, 2u, 3u), 0);
 }";
 
-fn looks<G>(gpu: &mut G, spirv: &[u32]) -> Result<Vec<f32>, GpuError>
+fn looks<G>(gpu: &mut G, spirv: Spirv<'_>) -> Result<Vec<f32>, GpuError>
 where
     G: Provide<CreateImage>
         + Provide<CreateBuffer>
@@ -439,7 +432,7 @@ fn programs_read_cubes_arrays_and_volumes() {
         out.extend(run.texel_in(3, 0, 3, 1, 2));
         run.buffer(4).copy_from_slice(&f32_bytes(&out));
     });
-    let want = looks(&mut sim, &spirv).unwrap();
+    let want = looks(&mut sim, spirv.spirv()).unwrap();
     let unorm = |v: u8| f32::from(v) / 255.0;
     assert_eq!(want[4 * 2..4 * 3], [unorm(80), unorm(175), unorm(7), 1.0]);
     assert_eq!(
@@ -449,7 +442,7 @@ fn programs_read_cubes_arrays_and_volumes() {
     assert_eq!(want[4 * 9], unorm((3 * 8 + 2 * 2 + 1) * 8));
 
     let Some(mut gpu) = gpu() else { return };
-    let real = looks(&mut gpu, &spirv).unwrap();
+    let real = looks(&mut gpu, spirv.spirv()).unwrap();
     assert!(
         real.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3),
         "{real:?}\n{want:?}"

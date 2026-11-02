@@ -71,8 +71,10 @@ reqwest = ["dep:seam-reqwest", "seam-reqwest?/reqwest", "seam-reqwest?/rustls"]
 sqlx = ["dep:seam-sqlx", "seam-sqlx?/sqlite", "seam-sqlx?/tokio"]
 # The GPU as effects, over Vulkan (`seam::ash`): buffers, images and
 # programs as scopes, uploads, draws and dispatches, synchronization worked
-# out by the handler. `SimGpu` simulates it.
-ash = ["dep:seam-ash", "seam-ash?/ash"]
+# out by the handler. `SimGpu` simulates it. With naga, for `Shader`:
+# WGSL and SPIR-V checked before they reach a driver, the safe way to
+# make a program.
+ash = ["dep:seam-ash", "seam-ash?/ash", "seam-ash?/naga"]
 # Unix effects (`seam::unix`), and their handlers over rustix and nix.
 unix = ["dep:seam-unix", "fs"]
 rustix = ["unix", "dep:seam-rustix"]

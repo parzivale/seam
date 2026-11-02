@@ -509,11 +509,11 @@ pub struct Raster {
 #[derive(Debug, Clone, Copy)]
 pub struct DrawPipeline<'a> {
     /// The vertex shader.
-    pub vertex: &'a [u32],
+    pub vertex: crate::Spirv<'a>,
     /// Its entry point.
     pub vertex_entry: &'a str,
     /// The fragment shader.
-    pub fragment: &'a [u32],
+    pub fragment: crate::Spirv<'a>,
     /// Its entry point.
     pub fragment_entry: &'a str,
     /// The vertex buffers it reads, by slot.
@@ -533,9 +533,9 @@ impl<'a> DrawPipeline<'a> {
     /// Draws triangles into one target in `target`, replacing it, with no
     /// vertex buffers, depth or multisampling.
     pub const fn new(
-        vertex: &'a [u32],
+        vertex: crate::Spirv<'a>,
         vertex_entry: &'a str,
-        fragment: &'a [u32],
+        fragment: crate::Spirv<'a>,
         fragment_entry: &'a str,
         target: Format,
     ) -> Self {

@@ -2,6 +2,7 @@
 //! fails the same way on [`SimGpu`](crate::SimGpu) as on real Vulkan, and
 //! never reaches the driver.
 
+use std::borrow::Cow;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -182,6 +183,7 @@ pub(crate) struct ProgramInfo<'a> {
     pub slots: &'a [(u32, u32)],
     pub push_constants: u32,
     pub draw: Option<&'a DrawInfo>,
+    pub needs: &'a [Need],
 }
 
 pub(crate) fn program(l: &impl Lookup, id: u64) -> Result<ProgramInfo<'_>, GpuError> {
@@ -193,6 +195,7 @@ pub(crate) fn program(l: &impl Lookup, id: u64) -> Result<ProgramInfo<'_>, GpuEr
             slots,
             push_constants,
             draw,
+            needs,
             ..
         }) => Ok(ProgramInfo {
             label,
@@ -201,6 +204,7 @@ pub(crate) fn program(l: &impl Lookup, id: u64) -> Result<ProgramInfo<'_>, GpuEr
             slots,
             push_constants: *push_constants,
             draw: draw.as_ref(),
+            needs,
         }),
         _ => Err(gone("program", id)),
     }
@@ -308,8 +312,31 @@ pub(crate) fn slots(op: &CreateProgram<'_>) -> (Vec<BindingKind>, Vec<(u32, u32)
 
 /// The SPIR-V magic number, the first word of every module.
 const MAGIC: u32 = 0x0723_0203;
-/// `OpEntryPoint`'s opcode.
-const OP_ENTRY_POINT: u32 = 15;
+
+/// Opcodes and operands seam reads.
+mod spv {
+    pub const ENTRY_POINT: u32 = 15;
+    pub const EXECUTION_MODE: u32 = 16;
+    pub const EXECUTION_MODE_ID: u32 = 331;
+    pub const TYPE_BOOL: u32 = 20;
+    pub const TYPE_INT: u32 = 21;
+    pub const TYPE_FLOAT: u32 = 22;
+    pub const CONSTANT: u32 = 43;
+    pub const CONSTANT_COMPOSITE: u32 = 44;
+    pub const SPEC_CONSTANT_TRUE: u32 = 48;
+    pub const SPEC_CONSTANT_FALSE: u32 = 49;
+    pub const SPEC_CONSTANT: u32 = 50;
+    pub const SPEC_CONSTANT_COMPOSITE: u32 = 51;
+    pub const DECORATE: u32 = 71;
+    /// Execution modes.
+    pub const LOCAL_SIZE: u32 = 17;
+    pub const LOCAL_SIZE_ID: u32 = 38;
+    /// Decorations.
+    pub const SPEC_ID: u32 = 1;
+    pub const BUILT_IN: u32 = 11;
+    /// The `WorkgroupSize` built-in.
+    pub const WORKGROUP_SIZE: u32 = 25;
+}
 
 /// The SPIR-V execution models a program's stages are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +356,7 @@ impl Stage {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Vertex => "Vertex",
             Self::Fragment => "Fragment",
@@ -339,43 +366,43 @@ impl Stage {
 }
 
 /// The instructions of `spirv`, after its header, checked to be whole: an
-/// error names what is wrong. Each item is an instruction's words, its
-/// opcode first.
+/// error, starting `what`, names what is wrong. Each item is an
+/// instruction's words, its opcode first.
 fn instructions<'a>(
     spirv: &'a [u32],
-    label: &str,
-) -> Result<impl Iterator<Item = &'a [u32]>, GpuError> {
+    what: &str,
+) -> Result<impl Iterator<Item = &'a [u32]> + Clone, GpuError> {
     if spirv.is_empty() {
-        return Err(invalid(format!("program `{label}` has no SPIR-V")));
+        return Err(invalid(format!("{what}: there is no SPIR-V")));
     }
     if spirv[0] == MAGIC.swap_bytes() {
         return Err(invalid(format!(
-            "program `{label}`: the SPIR-V is in the other byte order; read its bytes as \
+            "{what}: the SPIR-V is in the other byte order; read its bytes as \
              little-endian words (`u32::from_le_bytes`) on a little-endian host"
         )));
     }
     if spirv[0] != MAGIC {
         return Err(invalid(format!(
-            "program `{label}`: the code is not SPIR-V (it starts {:#010x}, not the magic \
+            "{what}: the code is not SPIR-V (it starts {:#010x}, not the magic \
              number {MAGIC:#010x})",
             spirv[0]
         )));
     }
     let Some(&[_, version, _generator, bound, schema]) = spirv.get(..5) else {
         return Err(invalid(format!(
-            "program `{label}`: the SPIR-V ends inside its header"
+            "{what}: the SPIR-V ends inside its header"
         )));
     };
     let (major, minor) = ((version >> 16) & 0xff, (version >> 8) & 0xff);
     if version & 0xff00_00ff != 0 || major != 1 || minor > 6 {
         return Err(invalid(format!(
-            "program `{label}`: SPIR-V version word {version:#010x} is not 1.0 to 1.6, \
+            "{what}: SPIR-V version word {version:#010x} is not 1.0 to 1.6, \
              which Vulkan 1.3 takes"
         )));
     }
     if bound == 0 || schema != 0 {
         return Err(invalid(format!(
-            "program `{label}`: the SPIR-V header is malformed (bound {bound}, schema {schema})"
+            "{what}: the SPIR-V header is malformed (bound {bound}, schema {schema})"
         )));
     }
     // Every instruction's word count, walked to the end: it must land on
@@ -386,7 +413,7 @@ fn instructions<'a>(
         let count = (body[at] >> 16) as usize;
         if count == 0 || count > body.len() - at {
             return Err(invalid(format!(
-                "program `{label}`: the SPIR-V is truncated or malformed (an instruction at \
+                "{what}: the SPIR-V is truncated or malformed (an instruction at \
                  word {} claims {count} words, and {} remain)",
                 at + 5,
                 body.len() - at
@@ -408,8 +435,9 @@ fn instructions<'a>(
 /// 1.6), a sane header, and an instruction stream whose word counts tile
 /// it exactly. Not a SPIR-V validator: a module that passes can still be
 /// invalid in ways only one (`spirv-val`) finds.
-pub(crate) fn module(spirv: &[u32], label: &str) -> Result<(), GpuError> {
-    instructions(spirv, label).map(|_| ())
+#[cfg(feature = "naga")]
+pub(crate) fn module(spirv: &[u32], what: &str) -> Result<(), GpuError> {
+    instructions(spirv, what).map(|_| ())
 }
 
 /// A literal string's bytes (SPIR-V packs four to a word, the first in the
@@ -427,44 +455,256 @@ fn literal(words: &[u32]) -> Option<Vec<u8>> {
     None
 }
 
-/// That `spirv` is a module (see [`module`]) with an `OpEntryPoint` named
-/// `entry` for `stage`.
-pub(crate) fn entry(spirv: &[u32], entry: &str, stage: Stage, label: &str) -> Result<(), GpuError> {
+/// A name from a module, quoted with anything unprintable escaped.
+fn quoted(name: &[u8]) -> String {
+    format!("\"{}\"", name.escape_ascii())
+}
+
+/// What one stage's words say, as far as seam reads them.
+struct Facts<'a> {
+    /// The entry point's `<id>`.
+    entry: u32,
+    insts: std::vec::Vec<&'a [u32]>,
+}
+
+impl Facts<'_> {
+    /// The instruction defining `id`, if it is a type or constant.
+    fn def(&self, id: u32) -> Option<&[u32]> {
+        self.insts.iter().copied().find(|i| {
+            let code = i[0] & 0xffff;
+            match code {
+                spv::TYPE_BOOL | spv::TYPE_INT | spv::TYPE_FLOAT => i.get(1) == Some(&id),
+                spv::CONSTANT
+                | spv::CONSTANT_COMPOSITE
+                | spv::SPEC_CONSTANT
+                | spv::SPEC_CONSTANT_TRUE
+                | spv::SPEC_CONSTANT_FALSE
+                | spv::SPEC_CONSTANT_COMPOSITE
+                // OpConstantTrue, OpConstantFalse, OpSpecConstantOp.
+                | 41
+                | 42
+                | 52 => i.get(2) == Some(&id),
+                _ => false,
+            }
+        })
+    }
+
+    /// The `SpecId` decorating `id`.
+    fn spec_id(&self, id: u32) -> Option<u32> {
+        self.insts.iter().find_map(|i| match **i {
+            [w, target, spv::SPEC_ID, n] if w & 0xffff == spv::DECORATE && target == id => Some(n),
+            _ => None,
+        })
+    }
+
+    /// The `<id>`s decorated with `SpecId` `n`.
+    fn spec_ids(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
+        self.insts.iter().filter_map(move |i| match **i {
+            [w, target, spv::SPEC_ID, m] if w & 0xffff == spv::DECORATE && m == n => Some(target),
+            _ => None,
+        })
+    }
+
+    /// `id`'s value as a 32-bit integer constant, specialized by
+    /// `constants`: `None` if seam cannot tell.
+    fn u32(&self, id: u32, constants: &[crate::Constant]) -> Option<u32> {
+        let def = self.def(id)?;
+        let ty = self.def(*def.get(1)?)?;
+        if ty[0] & 0xffff != spv::TYPE_INT || ty.get(2) != Some(&32) {
+            return None;
+        }
+        match def[0] & 0xffff {
+            spv::CONSTANT if def.len() == 4 => Some(def[3]),
+            spv::SPEC_CONSTANT if def.len() == 4 => {
+                let set = self
+                    .spec_id(id)
+                    .and_then(|n| constants.iter().find(|c| c.id == n));
+                Some(set.map_or(def[3], |c| c.bits))
+            }
+            _ => None,
+        }
+    }
+
+    /// The workgroup size, as the module gives it: `Err(())` if it is one
+    /// seam cannot evaluate, `Ok(None)` if there is none.
+    fn workgroup(&self, constants: &[crate::Constant]) -> Result<Option<[u32; 3]>, ()> {
+        let three = |ids: &[u32]| -> Result<Option<[u32; 3]>, ()> {
+            match *ids {
+                [x, y, z] => Ok(Some([
+                    self.u32(x, constants).ok_or(())?,
+                    self.u32(y, constants).ok_or(())?,
+                    self.u32(z, constants).ok_or(())?,
+                ])),
+                _ => Err(()),
+            }
+        };
+        // The `WorkgroupSize` built-in overrides every execution mode.
+        let builtin = self.insts.iter().find_map(|i| match **i {
+            [w, target, spv::BUILT_IN, spv::WORKGROUP_SIZE] if w & 0xffff == spv::DECORATE => {
+                Some(target)
+            }
+            _ => None,
+        });
+        if let Some(id) = builtin {
+            let def = self.def(id).ok_or(())?;
+            return match def[0] & 0xffff {
+                spv::CONSTANT_COMPOSITE | spv::SPEC_CONSTANT_COMPOSITE => three(&def[3..]),
+                _ => Err(()),
+            };
+        }
+        for i in &self.insts {
+            match (i[0] & 0xffff, i.get(1), i.get(2)) {
+                (spv::EXECUTION_MODE, Some(&e), Some(&spv::LOCAL_SIZE)) if e == self.entry => {
+                    return match i[3..] {
+                        [x, y, z] => Ok(Some([x, y, z])),
+                        _ => Err(()),
+                    };
+                }
+                (spv::EXECUTION_MODE_ID, Some(&e), Some(&spv::LOCAL_SIZE_ID))
+                    if e == self.entry =>
+                {
+                    return three(&i[3..]);
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Checks one stage's words: a module (see [`module`]) with an
+/// `OpEntryPoint` named `entry` for `stage`; for a compute stage, its
+/// workgroup size within `limits` (where seam can evaluate it; where it
+/// cannot, refused if `strict`, the caller's to keep otherwise); and that
+/// each of `constants` the module declares is a 32-bit or `bool` one.
+pub(crate) fn code(
+    spirv: &[u32],
+    entry: &str,
+    stage: Stage,
+    label: &str,
+    constants: &[crate::Constant],
+    limits: &crate::Limits,
+    strict: bool,
+) -> Result<(), GpuError> {
+    let what = format!("program `{label}`");
+    let insts: Vec<&[u32]> = instructions(spirv, &what)?.collect();
     let mut others = Vec::new();
-    for inst in instructions(spirv, label)? {
-        if inst[0] & 0xffff != OP_ENTRY_POINT {
+    let mut found = None;
+    for inst in &insts {
+        if inst[0] & 0xffff != spv::ENTRY_POINT {
             continue;
         }
         // `OpEntryPoint ExecutionModel %id "name" %interface...`
-        let (Some(&model), Some(name)) = (inst.get(1), inst.get(3..).and_then(literal)) else {
+        let (Some(&model), Some(&id), Some(name)) =
+            (inst.get(1), inst.get(2), inst.get(3..).and_then(literal))
+        else {
             return Err(invalid(format!(
-                "program `{label}`: the SPIR-V has a malformed OpEntryPoint"
+                "{what}: the SPIR-V has a malformed OpEntryPoint"
             )));
         };
         if name == entry.as_bytes() && model == stage.model() {
-            return Ok(());
+            found = Some(id);
+            break;
         }
-        others.push((model, String::from_utf8_lossy(&name).into_owned()));
+        others.push((model, name));
     }
-    let found = if others.is_empty() {
-        "none".into()
-    } else {
-        others
-            .iter()
-            .map(|(m, n)| {
-                let model = [Stage::Vertex, Stage::Fragment, Stage::Compute]
-                    .into_iter()
-                    .find(|s| s.model() == *m)
-                    .map_or_else(|| format!("model {m}"), |s| s.name().into());
-                format!("`{n}` ({model})")
-            })
-            .collect::<Vec<String>>()
-            .join(", ")
+    let Some(id) = found else {
+        let found = if others.is_empty() {
+            "none".into()
+        } else {
+            others
+                .iter()
+                .map(|(m, n)| {
+                    let model = [Stage::Vertex, Stage::Fragment, Stage::Compute]
+                        .into_iter()
+                        .find(|s| s.model() == *m)
+                        .map_or_else(|| format!("model {m}"), |s| s.name().into());
+                    format!("{} ({model})", quoted(n))
+                })
+                .collect::<Vec<String>>()
+                .join(", ")
+        };
+        return Err(invalid(format!(
+            "{what}: the SPIR-V has no {} entry point {entry:?} (it has: {found})",
+            stage.name()
+        )));
     };
-    Err(invalid(format!(
-        "program `{label}`: the SPIR-V has no {} entry point `{entry}` (it has: {found})",
-        stage.name()
-    )))
+    let facts = Facts { entry: id, insts };
+
+    for c in constants {
+        for target in facts.spec_ids(c.id) {
+            let def = facts.def(target).unwrap_or(&[0]);
+            let fits = match def[0] & 0xffff {
+                spv::SPEC_CONSTANT_TRUE | spv::SPEC_CONSTANT_FALSE => {
+                    if c.bits > 1 {
+                        return Err(invalid(format!(
+                            "{what}: constant {} is a bool, set to {} (0 or 1)",
+                            c.id, c.bits
+                        )));
+                    }
+                    true
+                }
+                spv::SPEC_CONSTANT => def.get(1).and_then(|&t| facts.def(t)).is_some_and(|ty| {
+                    matches!(ty[0] & 0xffff, spv::TYPE_INT | spv::TYPE_FLOAT)
+                        && ty.get(2) == Some(&32)
+                }),
+                _ => false,
+            };
+            if !fits {
+                let ty = def
+                    .get(1)
+                    .and_then(|&t| facts.def(t))
+                    .and_then(|ty| match ty[0] & 0xffff {
+                        spv::TYPE_INT => Some(format!("{}-bit integer", ty.get(2)?)),
+                        spv::TYPE_FLOAT => Some(format!("{}-bit float", ty.get(2)?)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "not a scalar".into());
+                return Err(invalid(format!(
+                    "{what}: specialization constant {} is a {ty} in the shader; a Constant \
+                     sets 32-bit and bool ones",
+                    c.id
+                )));
+            }
+        }
+    }
+
+    if stage == Stage::Compute {
+        match facts.workgroup(constants) {
+            Ok(Some(size)) => workgroup_size(&what, size, limits)?,
+            Ok(None) if strict => {
+                return Err(invalid(format!("{what}: the shader has no workgroup size")));
+            }
+            Err(()) if strict => {
+                return Err(invalid(format!(
+                    "{what}: the shader's workgroup size is not one seam can evaluate"
+                )));
+            }
+            Ok(None) | Err(()) => {}
+        }
+    }
+    Ok(())
+}
+
+/// That a workgroup of `size` is within what the device runs
+/// (`maxComputeWorkGroupSize`, `maxComputeWorkGroupInvocations`).
+fn workgroup_size(what: &str, size: [u32; 3], limits: &crate::Limits) -> Result<(), GpuError> {
+    let max = limits.workgroup_size;
+    if size.contains(&0) || size.iter().zip(max).any(|(&s, m)| s > m) {
+        return Err(invalid(format!(
+            "{what}: a workgroup of {size:?} is outside the device's 1 to {max:?} \
+             (Limits::workgroup_size)"
+        )));
+    }
+    let n: u64 = size.iter().map(|&s| u64::from(s)).product();
+    if n > u64::from(limits.workgroup_invocations) {
+        return Err(invalid(format!(
+            "{what}: a workgroup of {size:?} is {n} invocations, more than the device's {} \
+             (Limits::workgroup_invocations)",
+            limits.workgroup_invocations
+        )));
+    }
+    Ok(())
 }
 
 /// That a dispatch of `groups` workgroups is within what the device
@@ -480,15 +720,164 @@ pub(crate) fn groups(l: &impl Lookup, what: &str, groups: [u32; 3]) -> Result<()
     Ok(())
 }
 
-pub(crate) fn create_program(op: &CreateProgram<'_>) -> Result<(), GpuError> {
-    let label = op.label;
-    match op.kind {
-        ProgramKind::Compute { spirv, entry: e } => entry(spirv, e, Stage::Compute, label)?,
-        ProgramKind::Draw(p) => {
-            entry(p.vertex, p.vertex_entry, Stage::Vertex, label)?;
-            entry(p.fragment, p.fragment_entry, Stage::Fragment, label)?;
+/// What a checked shader reads a binding element as: checked against what
+/// is bound to it, each time it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "naga"), allow(dead_code))]
+pub(crate) enum Need {
+    /// Anything of the binding's kind: what the caller of
+    /// [`Spirv::new_unchecked`](crate::Spirv::new_unchecked) promised, or
+    /// a binding the shader does not read.
+    Any,
+    /// A buffer of at least `min` bytes.
+    Buffer { min: u64 },
+    /// An image of this shape.
+    Image {
+        dim: Dim,
+        multi: bool,
+        class: Class,
+        /// A storage image's format.
+        storage: Option<Format>,
+    },
+}
+
+/// An image view's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "naga"), allow(dead_code))]
+pub(crate) enum Dim {
+    D2,
+    D2Array,
+    Cube,
+    D3,
+}
+
+/// What an image holds, as a shader reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "naga"), allow(dead_code))]
+pub(crate) enum Class {
+    Float,
+    Sint,
+    Uint,
+    Depth,
+}
+
+impl Class {
+    #[cfg_attr(not(feature = "naga"), allow(dead_code))]
+    pub(crate) const fn of(f: Format) -> Self {
+        match f {
+            Format::R32Sint => Self::Sint,
+            f if f.is_integer() => Self::Uint,
+            _ => Self::Float,
         }
     }
+}
+
+/// That `img` is what `need` says.
+fn fits(img: &CreateImage, dim: Dim, multi: bool, class: Class, storage: Option<Format>) -> bool {
+    let shape = match dim {
+        Dim::D2 => img.kind == ImageKind::D2 && img.layers == 1,
+        Dim::D2Array => img.kind == ImageKind::D2 && img.layers > 1,
+        Dim::Cube => img.kind == ImageKind::Cube && img.layers == 6,
+        Dim::D3 => img.kind == ImageKind::D3,
+    };
+    let holds = match class {
+        Class::Depth => img.format.is_depth(),
+        Class::Float => !img.format.is_integer(),
+        c => !img.format.is_depth() && img.format.is_integer() && Class::of(img.format) == c,
+    };
+    shape && holds && (img.samples > 1) == multi && storage.is_none_or(|f| f == img.format)
+}
+
+/// The slot of binding `b`'s first element.
+#[cfg_attr(not(feature = "naga"), allow(dead_code))]
+pub(crate) fn first_slot(op: &CreateProgram<'_>, b: u32) -> usize {
+    op.counts
+        .iter()
+        .take(b as usize)
+        .map(|&n| n as usize)
+        .sum::<usize>()
+        + if op.counts.is_empty() { b as usize } else { 0 }
+}
+
+/// One stage's code, ready for the driver: its words, and whether the
+/// program's specialization constants are given to the driver for it
+/// (they are not for a checked [`Shader`](crate::Shader), whose words
+/// naga has written with them set).
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "ash"), allow(dead_code))]
+pub(crate) struct StageCode<'a> {
+    pub words: Cow<'a, [u32]>,
+    pub specialize: bool,
+}
+
+/// A program, checked: each stage's code (one for compute, the vertex
+/// then the fragment stage for a draw), and what each binding element
+/// needs. Made only by [`create_program`].
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "ash"), allow(dead_code))]
+pub(crate) struct Prepared<'a> {
+    pub stages: Vec<StageCode<'a>>,
+    pub needs: Vec<Need>,
+}
+
+/// Checks a program, against the device's `limits`, and readies its code.
+pub(crate) fn create_program<'a>(
+    op: &CreateProgram<'a>,
+    limits: &crate::Limits,
+) -> Result<Prepared<'a>, GpuError> {
+    let label = op.label;
+    shape(op)?;
+    let stages: Vec<(crate::Spirv<'a>, &str, Stage)> = match op.kind {
+        ProgramKind::Compute { spirv, entry } => vec![(spirv, entry, Stage::Compute)],
+        ProgramKind::Draw(p) => vec![
+            (p.vertex, p.vertex_entry, Stage::Vertex),
+            (p.fragment, p.fragment_entry, Stage::Fragment),
+        ],
+    };
+    #[cfg_attr(not(feature = "naga"), allow(unused_mut))]
+    let mut needs = vec![Need::Any; slots(op).0.len()];
+    let mut out = Vec::new();
+    #[cfg(feature = "naga")]
+    let mut checked = Vec::new();
+    for (code_, entry, stage) in stages {
+        if entry.contains('\0') {
+            return Err(invalid(format!(
+                "program `{label}`: entry point {entry:?} holds a NUL byte, which no SPIR-V \
+                 name does"
+            )));
+        }
+        let stage_code = match code_.0 {
+            crate::shader::Code::Unchecked(words) => {
+                code(words, entry, stage, label, op.constants, limits, false)?;
+                StageCode {
+                    words: Cow::Borrowed(words),
+                    specialize: true,
+                }
+            }
+            #[cfg(feature = "naga")]
+            crate::shader::Code::Checked(shader) => {
+                let mut p = crate::shader::prepare(shader, op, entry, stage, limits, &mut needs)?;
+                code(&p.words, entry, stage, label, &[], limits, true)?;
+                let words = Cow::Owned(core::mem::take(&mut p.words));
+                checked.push((stage, p));
+                StageCode {
+                    words,
+                    specialize: false,
+                }
+            }
+        };
+        out.push(stage_code);
+    }
+    #[cfg(feature = "naga")]
+    if let [(Stage::Vertex, v), (Stage::Fragment, f)] = checked.as_slice() {
+        crate::shader::interface(label, v, f)?;
+    }
+    Ok(Prepared { stages: out, needs })
+}
+
+/// The checks of a program that are not of its code.
+fn shape(op: &CreateProgram<'_>) -> Result<(), GpuError> {
+    let label = op.label;
     if !op.push_constants.is_multiple_of(4) || op.push_constants > 128 {
         return Err(invalid(format!(
             "program `{label}`: push constants must be a multiple of 4 bytes, at most 128"
@@ -846,6 +1235,46 @@ fn bindings(
                 p.label,
                 name(i)
             )));
+        }
+        // What a checked shader reads it as.
+        match (p.needs.get(i).copied().unwrap_or(Need::Any), *b) {
+            (Need::Buffer { min }, Bind::Uniform(buf) | Bind::Storage(buf)) => {
+                let (size, _) = buffer(l, buf.raw())?;
+                if size < min {
+                    return Err(invalid(format!(
+                        "program `{}`: the shader reads {} bytes of {}, a buffer of {size}",
+                        p.label,
+                        min,
+                        name(i)
+                    )));
+                }
+            }
+            (
+                Need::Image {
+                    dim,
+                    multi,
+                    class,
+                    storage,
+                },
+                Bind::Texture(img) | Bind::StorageImage(img) | Bind::Sampled(img, _),
+            ) => {
+                let op = image(l, img.raw())?;
+                if !fits(&op, dim, multi, class, storage) {
+                    return Err(invalid(format!(
+                        "program `{}`: the shader reads {} as a {dim:?} image{} of {class:?}{}, \
+                         and it is a {:?} image of {} layers, {} samples, {:?}",
+                        p.label,
+                        name(i),
+                        if multi { ", multisampled," } else { "" },
+                        storage.map_or_else(String::new, |f| format!(" in {f:?}")),
+                        op.kind,
+                        op.layers,
+                        op.samples,
+                        op.format
+                    )));
+                }
+            }
+            _ => {}
         }
     }
     if push.len() as u32 != p.push_constants {

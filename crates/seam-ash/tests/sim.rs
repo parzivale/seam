@@ -1,28 +1,21 @@
 //! The simulated GPU: data movement, checks, emulators, clears.
+#![cfg(feature = "naga")]
 
 use seam_ash::*;
 use seam_core::prelude::*;
 
-fn wgsl(src: &str) -> Vec<u32> {
-    let module = naga::front::wgsl::parse_str(src).expect("the WGSL parses");
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .expect("the WGSL validates");
-    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
-        .expect("SPIR-V")
+fn wgsl(src: &str) -> Shader {
+    Shader::from_wgsl(src).expect("the WGSL compiles and validates")
 }
 
 /// A compute shader `main` that does nothing: the simulation never runs
 /// SPIR-V, but checks it as `Ash` does, so a program needs a real module.
-fn compute() -> Vec<u32> {
+fn compute() -> Shader {
     wgsl("@compute @workgroup_size(64) fn main() {}")
 }
 
 /// A vertex shader `vs` and a fragment shader `fs`, as [`compute`].
-fn draw() -> Vec<u32> {
+fn draw() -> Shader {
     wgsl(
         "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
          @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
@@ -73,9 +66,9 @@ fn draws_clear_their_target_and_run_their_emulator() {
     });
     let draw = draw();
     let kind = ProgramKind::Draw(DrawPipeline::new(
-        &draw,
+        draw.spirv(),
         "vs",
-        &draw,
+        draw.spirv(),
         "fs",
         Format::Bgra8Unorm,
     ));
@@ -106,7 +99,8 @@ fn draws_clear_their_target_and_run_their_emulator() {
 fn mistakes_are_caught() {
     let mut gpu = SimGpu::new();
     let compute = compute();
-    let program = CreateProgram::compute("p", &compute, "main", &[BindingKind::StorageBuffer]);
+    let program =
+        CreateProgram::compute("p", compute.spirv(), "main", &[BindingKind::StorageBuffer]);
     gpu.acquire(program, |gpu, program| {
         gpu.acquire(CreateBuffer::new(4, BufferUsage::UNIFORM), |gpu, buf| {
             let wrong_kind =
@@ -177,7 +171,12 @@ fn samples(sampler: CreateSampler, us: &'static [f32]) -> Result<Vec<f32>, GpuEr
             .collect();
     });
     let compute = compute();
-    let program = CreateProgram::compute("read", &compute, "main", &[BindingKind::SampledImage]);
+    let program = CreateProgram::compute(
+        "read",
+        compute.spirv(),
+        "main",
+        &[BindingKind::SampledImage],
+    );
     gpu.acquire(program, |gpu, program| {
         let image = CreateImage::new(3, 1, Format::R8Unorm, ImageUsage::SAMPLED);
         gpu.acquire(image, |gpu, img| {
@@ -230,7 +229,12 @@ fn emulators_sample_as_the_gpu_does() {
 fn a_closed_sampler_cannot_be_bound() {
     let mut gpu = SimGpu::new();
     let compute = compute();
-    let program = CreateProgram::compute("read", &compute, "main", &[BindingKind::SampledImage]);
+    let program = CreateProgram::compute(
+        "read",
+        compute.spirv(),
+        "main",
+        &[BindingKind::SampledImage],
+    );
     let err = gpu
         .acquire(program, |gpu, program| {
             let image = CreateImage::new(1, 1, Format::R8Unorm, ImageUsage::SAMPLED);
@@ -282,7 +286,7 @@ fn emulators_see_targets_depth_buffers_and_indices() {
     });
     let format = Format::Rgba8Unorm;
     let draw = draw();
-    let pipeline = DrawPipeline::new(&draw, "vs", &draw, "fs", format)
+    let pipeline = DrawPipeline::new(draw.spirv(), "vs", draw.spirv(), "fs", format)
         .target(1, Some(ColorTarget::new(format)))
         .vertex_buffer(1, VertexLayout::new(2, &[]).per_instance())
         .depth(DepthState::new(Format::D32Float))
@@ -351,7 +355,7 @@ fn indirect_counts_past_the_workgroup_limit_are_refused() {
     // counts as it runs, so it can.
     let mut gpu = SimGpu::new();
     let compute = compute();
-    let program = CreateProgram::compute("p", &compute, "main", &[]);
+    let program = CreateProgram::compute("p", compute.spirv(), "main", &[]);
     let err = gpu
         .acquire(program, |gpu, program| {
             gpu.acquire(CreateBuffer::new(12, BufferUsage::INDIRECT), |gpu, buf| {
@@ -360,7 +364,11 @@ fn indirect_counts_past_the_workgroup_limit_are_refused() {
                     .flat_map(|c| c.to_le_bytes())
                     .collect();
                 gpu.perform(Upload::new(*buf, &counts))?;
-                gpu.perform(DispatchIndirect::new(*program, &[], *buf, 0))
+                // SAFETY: on `SimGpu` alone, which reads the counts as it runs
+                // and refuses those past its limits: no GPU runs this.
+                #[allow(unsafe_code)]
+                let dispatch = unsafe { DispatchIndirect::new(*program, &[], *buf, 0) };
+                gpu.perform(dispatch)
             })
         })
         .unwrap_err();

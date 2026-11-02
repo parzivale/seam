@@ -418,6 +418,11 @@ struct Features {
     precise_occlusion: bool,
     /// The Vulkan memory model.
     memory_model: bool,
+    /// Its device scope.
+    memory_model_device_scope: bool,
+    /// `robustBufferAccess2`, which defines index reads past the index
+    /// buffer.
+    robust2: bool,
 }
 
 impl Features {
@@ -437,6 +442,11 @@ impl Features {
             (self.addresses, GpuFeatures::ADDRESSES),
             (self.precise_occlusion, GpuFeatures::PRECISE_OCCLUSION),
             (self.memory_model, GpuFeatures::MEMORY_MODEL),
+            (
+                self.memory_model_device_scope,
+                GpuFeatures::MEMORY_MODEL_DEVICE_SCOPE,
+            ),
+            (self.robust2, GpuFeatures::ROBUST_BUFFER_ACCESS_2),
         ] {
             if on {
                 f = f | flag;
@@ -506,6 +516,16 @@ fn limits(l: &vk::PhysicalDeviceLimits, sub: &vk::PhysicalDeviceSubgroupProperti
         } else {
             1 << (31 - samples.leading_zeros())
         },
+        viewport: l.max_viewport_dimensions,
+        // Rounded inwards, to whole pixels.
+        viewport_bounds: [
+            l.viewport_bounds_range[0].ceil() as i32,
+            l.viewport_bounds_range[1].floor() as i32,
+        ],
+        vertex_attributes: l.max_vertex_input_attributes,
+        vertex_bindings: l.max_vertex_input_bindings,
+        vertex_attribute_offset: l.max_vertex_input_attribute_offset,
+        vertex_stride: l.max_vertex_input_binding_stride,
         subgroup_size: sub.subgroup_size,
         subgroup_ops: ops,
     }
@@ -541,6 +561,8 @@ struct Dev {
     /// How far it goes, for the checks that need it (a dispatch's
     /// workgroups).
     limits: Limits,
+    /// Which formats it draws into, for the checks of draw programs.
+    attachable: validate::Attachable,
     /// Whether each format filters linearly in optimal tiling, as asked.
     linear: Mutex<HashMap<Format, bool>>,
     /// The images whose tiling (a dmabuf's modifier) does not filter
@@ -1000,12 +1022,27 @@ impl Dev {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
-        // The Vulkan memory model, where the device has it: shaders from
-        // rust-gpu declare it. And the optional core features.
-        let mut has12 = vk::PhysicalDeviceVulkan12Features::default();
         // SAFETY: a plain query.
+        let available =
+            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let has = |name: &core::ffi::CStr| {
+            available
+                .iter()
+                .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
+        };
+        let robustness2 = has(vk::EXT_ROBUSTNESS2_NAME);
+        // The Vulkan memory model, where the device has it: shaders from
+        // rust-gpu declare it. `robustBufferAccess2`, where it has it. And
+        // the optional core features.
+        let mut has12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut has_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        // SAFETY: a plain query; the robustness2 structure is chained only
+        // where the device has the extension.
         let has10 = unsafe {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut has12);
+            if robustness2 {
+                f2 = f2.push_next(&mut has_robust2);
+            }
             instance.get_physical_device_features2(physical, &mut f2);
             f2.features
         };
@@ -1028,11 +1065,16 @@ impl Dev {
             addresses: has12.buffer_device_address == vk::TRUE,
             precise_occlusion: has10.occlusion_query_precise == vk::TRUE,
             memory_model: has12.vulkan_memory_model == vk::TRUE,
+            memory_model_device_scope: has12.vulkan_memory_model == vk::TRUE
+                && has12.vulkan_memory_model_device_scope == vk::TRUE,
+            robust2: robustness2 && has_robust2.robust_buffer_access2 == vk::TRUE,
         };
         // Robust buffer access, which every device `pick` takes has: an
         // index (or an indirect command) may reach a vertex past a vertex
         // buffer's end, which seam cannot check on the CPU, and without it
-        // that is undefined. It costs some speed on some GPUs.
+        // that is undefined. It costs some speed on some GPUs. It does not
+        // cover index reads: an indexed indirect draw may read past the
+        // index buffer, which needs `robustBufferAccess2` (above).
         let f10 = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(true)
             .draw_indirect_first_instance(features.draw_indirect_first_instance)
@@ -1043,19 +1085,18 @@ impl Dev {
             .multi_draw_indirect(features.multi_draw_indirect)
             .occlusion_query_precise(features.precise_occlusion);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .vulkan_memory_model(has12.vulkan_memory_model == vk::TRUE)
-            .vulkan_memory_model_device_scope(has12.vulkan_memory_model_device_scope == vk::TRUE)
+            .vulkan_memory_model(features.memory_model)
+            .vulkan_memory_model_device_scope(features.memory_model_device_scope)
             .buffer_device_address(features.addresses);
-        // SAFETY: a plain query.
-        let available =
-            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
-        let has = |name: &core::ffi::CStr| {
-            available
-                .iter()
-                .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
-        };
-        let enabled: Vec<&core::ffi::CStr> =
+        // Index reads past the index buffer defined, for indexed indirect
+        // draws, where the device has it.
+        let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .robust_buffer_access2(features.robust2);
+        let mut enabled: Vec<&core::ffi::CStr> =
             wanted_extensions().into_iter().filter(|n| has(n)).collect();
+        if features.robust2 {
+            enabled.push(vk::EXT_ROBUSTNESS2_NAME);
+        }
         let enabled_ptrs: Vec<*const core::ffi::c_char> =
             enabled.iter().map(|n| n.as_ptr()).collect();
         let device_info = vk::DeviceCreateInfo::default()
@@ -1064,6 +1105,11 @@ impl Dev {
             .enabled_features(&f10)
             .push_next(&mut f13)
             .push_next(&mut f12);
+        let device_info = if features.robust2 {
+            device_info.push_next(&mut robust2)
+        } else {
+            device_info
+        };
         // SAFETY: `physical` came from this instance, and supports the
         // features requested (checked in `pick`).
         let device = match unsafe { instance.create_device(physical, &device_info, None) } {
@@ -1117,6 +1163,35 @@ impl Dev {
                 .map_err(vk_error)?;
             (mem, pool)
         };
+        // Which formats it draws into: asked once, as programs are made
+        // on other threads.
+        let attachable = validate::Attachable::of(|format| {
+            // SAFETY: a plain query.
+            let props = unsafe {
+                instance.get_physical_device_format_properties(physical, vk_format(format))
+            };
+            let f = props.optimal_tiling_features;
+            let mut bits = 0;
+            for (has, bit) in [
+                (
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+                    validate::Attachable::COLOR,
+                ),
+                (
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
+                    validate::Attachable::BLEND,
+                ),
+                (
+                    vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+                    validate::Attachable::DEPTH,
+                ),
+            ] {
+                if f.contains(has) {
+                    bits |= bit;
+                }
+            }
+            bits
+        });
         let info = GpuInfo {
             name: props
                 .device_name_as_c_str()
@@ -1143,6 +1218,7 @@ impl Dev {
             ext,
             features,
             limits: info.limits,
+            attachable,
             linear: Mutex::new(HashMap::new()),
             unfiltered: std::collections::HashSet::new(),
             timestamps: (f64::from(props.limits.timestamp_period), timestamp_bits),
@@ -1198,6 +1274,15 @@ impl Dev {
             }
         }
         best.map(|(_, pd, family, props)| (pd, family, props))
+    }
+
+    /// What programs made on it are checked against.
+    fn caps(&self) -> validate::Caps {
+        validate::Caps {
+            limits: self.limits,
+            features: self.features.public(),
+            formats: self.attachable,
+        }
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -1625,6 +1710,23 @@ impl Dev {
         let seq = self.batch()?.seq;
         let mut buffer_infos = Vec::new();
         let mut image_infos = Vec::new();
+        // An image bound as a storage image is in GENERAL (`uses` moves an
+        // image used in two layouts at once to GENERAL), so where it is
+        // sampled too, those descriptors name GENERAL as well.
+        let storage: Vec<u64> = bindings
+            .iter()
+            .filter_map(|b| match *b {
+                Bind::StorageImage(img) => Some(img.raw()),
+                _ => None,
+            })
+            .collect();
+        let sampled_layout = |img: Image| {
+            if storage.contains(&img.raw()) {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            }
+        };
         for b in bindings {
             match *b {
                 Bind::Uniform(buf) | Bind::Storage(buf) => {
@@ -1650,7 +1752,7 @@ impl Dev {
                     image_infos.push(vk::DescriptorImageInfo {
                         sampler,
                         image_view: view,
-                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        image_layout: sampled_layout(img),
                     });
                 }
                 Bind::Texture(img) | Bind::StorageImage(img) => {
@@ -1658,7 +1760,7 @@ impl Dev {
                         unreachable!()
                     };
                     let image_layout = if matches!(b, Bind::Texture(_)) {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        sampled_layout(img)
                     } else {
                         vk::ImageLayout::GENERAL
                     };
@@ -2207,7 +2309,8 @@ impl Dev {
         // counts tile the code exactly, it declares the entry point the
         // pipeline names (of the stage's execution model), its workgroup
         // size is within the device's limits where seam can evaluate it,
-        // and the specialization constants set are 32-bit or bool ones.
+        // the specialization constants set are 32-bit or bool ones, and the
+        // memory model capabilities it declares are features enabled.
         // The words are then either naga's, written from a module naga
         // validated (`Shader`), with every capability and extension they
         // declare one every Vulkan 1.3 device has, its resources, push
@@ -2225,9 +2328,9 @@ impl Dev {
         device: &ash::Device,
         features: Features,
         op: &CreateProgram<'_>,
-        limits: &Limits,
+        caps: &validate::Caps,
     ) -> Result<(ResInfo, Kind), GpuError> {
-        let code = validate::create_program(op, limits)?;
+        let code = validate::create_program(op, caps)?;
         let set_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = op
             .bindings
             .iter()
@@ -2797,6 +2900,18 @@ impl Dev {
                             .into(),
                     ));
                 }
+                // The GPU reads the command's indices, which may reach past
+                // the index buffer: defined only with
+                // `robustBufferAccess2`, `robustBufferAccess` covering
+                // vertex reads, not index reads.
+                if op.index.is_some() && !self.features.robust2 {
+                    return Err(GpuError::Unsupported(
+                        "this device draws indexed indirect commands only with \
+                         robustBufferAccess2, which it lacks \
+                         (GpuFeatures::ROBUST_BUFFER_ACCESS_2)"
+                            .into(),
+                    ));
+                }
                 if ind.count > 1 && !self.features.multi_draw_indirect {
                     return Err(GpuError::Unsupported(
                         "this device draws one indirect command at a time".into(),
@@ -2965,9 +3080,13 @@ impl Dev {
         // pipeline's formats; the set and push constants match its layout;
         // the buffers were validated, their offsets within them; vertices
         // an index or indirect command reaches past a vertex buffer are
-        // defined, as `robustBufferAccess` is on; an indirect command's
-        // first instance is defined, as indirect draws happen only with
-        // `drawIndirectFirstInstance` on.
+        // defined, as `robustBufferAccess` is on; a direct indexed draw's
+        // indices are within the index buffer (validated), and an indexed
+        // indirect draw's reads past it are defined, as such draws happen
+        // only with `robustBufferAccess2` on; an indirect command's first
+        // instance is defined, as indirect draws happen only with
+        // `drawIndirectFirstInstance` on; the viewport and scissor are
+        // within the device's limits (validated).
         unsafe {
             if let Some((pool, index)) = occlusion {
                 self.device.cmd_reset_query_pool(cmd, pool, index, 1);
@@ -3867,11 +3986,11 @@ now! {
 /// Compiles on the calling thread, outside the lock.
 impl Perform<Opening<CreateProgram<'_>>> for Ash {
     fn perform(&mut self, Opening(op, _): Opening<CreateProgram<'_>>) -> Result<Program, GpuError> {
-        let (features, limits) = {
+        let (features, caps) = {
             let dev = self.dev();
-            (dev.features, dev.limits)
+            (dev.features, dev.caps())
         };
-        let built = Dev::build_program(&self.shared.device, features, &op, &limits)?;
+        let built = Dev::build_program(&self.shared.device, features, &op, &caps)?;
         Ok(self.dev().add_program(built))
     }
 }
@@ -4065,9 +4184,9 @@ impl Ash {
     /// compile), so an executor's thread is never blocked by it.
     async fn create_program_async(&self, op: &CreateProgram<'_>) -> Result<Program, GpuError> {
         let spec = ProgramSpec::of(op);
-        let (features, limits) = {
+        let (features, caps) = {
             let dev = self.dev();
-            (dev.features, dev.limits)
+            (dev.features, dev.caps())
         };
         let compiling = Arc::new(Compiling::default());
         let device = self.shared.device.clone();
@@ -4077,7 +4196,7 @@ impl Ash {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let (compiling, device) = theirs;
-                let built = Dev::build_program(&device, features, &spec.op(), &limits);
+                let built = Dev::build_program(&device, features, &spec.op(), &caps);
                 let mut state = compiling
                     .state
                     .lock()

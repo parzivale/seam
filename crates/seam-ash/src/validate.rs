@@ -72,6 +72,146 @@ pub(crate) const fn filters_linearly_everywhere(format: Format) -> bool {
     }
 }
 
+/// Every [`Format`], in declaration order: `FORMATS[f as usize] == f`.
+pub(crate) const FORMATS: [Format; 37] = {
+    use Format as F;
+    [
+        F::R8Unorm,
+        F::Rg8Unorm,
+        F::Rgba8Unorm,
+        F::Rgba8Snorm,
+        F::Bgra8Unorm,
+        F::Rgba8Srgb,
+        F::Bgra8Srgb,
+        F::R8Uint,
+        F::Rgba8Uint,
+        F::R16Unorm,
+        F::Rgba16Unorm,
+        F::R16Float,
+        F::Rg16Float,
+        F::Rgba16Float,
+        F::R16Uint,
+        F::R32Float,
+        F::Rg32Float,
+        F::Rgba32Float,
+        F::R32Uint,
+        F::Rg32Uint,
+        F::Rgba32Uint,
+        F::R32Sint,
+        F::Rgb10A2Unorm,
+        F::Rg11B10Float,
+        F::D16Unorm,
+        F::D32Float,
+        F::D24UnormS8Uint,
+        F::D32FloatS8Uint,
+        F::Bc1Unorm,
+        F::Bc1Srgb,
+        F::Bc3Unorm,
+        F::Bc3Srgb,
+        F::Bc4Unorm,
+        F::Bc5Unorm,
+        F::Bc6hUfloat,
+        F::Bc7Unorm,
+        F::Bc7Srgb,
+    ]
+};
+
+const _: () = {
+    let mut i = 0;
+    while i < FORMATS.len() {
+        assert!(FORMATS[i] as usize == i, "FORMATS is in declaration order");
+        i += 1;
+    }
+    assert!(Format::Bc7Srgb as usize + 1 == FORMATS.len(), "FORMATS has them all");
+};
+
+/// Which formats a device draws into, in optimal tiling: per format, the
+/// bits [`Attachable::COLOR`], [`Attachable::BLEND`] and
+/// [`Attachable::DEPTH`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Attachable([u8; FORMATS.len()]);
+
+impl Attachable {
+    /// `COLOR_ATTACHMENT`.
+    pub(crate) const COLOR: u8 = 1;
+    /// `COLOR_ATTACHMENT_BLEND`.
+    pub(crate) const BLEND: u8 = 2;
+    /// `DEPTH_STENCIL_ATTACHMENT`.
+    pub(crate) const DEPTH: u8 = 4;
+
+    /// Each format's bits, as `of` gives them.
+    #[cfg_attr(not(feature = "ash"), allow(dead_code))]
+    pub(crate) fn of(of: impl Fn(Format) -> u8) -> Self {
+        Self(FORMATS.map(of))
+    }
+
+    /// What every Vulkan 1.3 device draws into: the specification's
+    /// required format support. Its colour formats are the 8-bit
+    /// unsigned normalized and sRGB ones, `A2B10G10R10`, the 16-bit
+    /// float ones (blending, all of these), and the integer and 32-bit
+    /// float ones (not blending); not `Rgba8Snorm`, the 16-bit normalized
+    /// ones or `Rg11B10Float`. Of depth it requires `D16Unorm`, one of
+    /// `X8_D24` and `D32Float`, and one of `D24UnormS8Uint` and
+    /// `D32FloatS8Uint`: [`SimGpu`](crate::SimGpu) takes the 32-bit float
+    /// ones (as AMD's and Apple's devices do), so refuses
+    /// `D24UnormS8Uint`.
+    pub(crate) const MINIMUM: Self = {
+        use Format as F;
+        let mut bits = [0u8; FORMATS.len()];
+        let mut i = 0;
+        while i < FORMATS.len() {
+            bits[i] = match FORMATS[i] {
+                F::R8Unorm
+                | F::Rg8Unorm
+                | F::Rgba8Unorm
+                | F::Bgra8Unorm
+                | F::Rgba8Srgb
+                | F::Bgra8Srgb
+                | F::R16Float
+                | F::Rg16Float
+                | F::Rgba16Float
+                | F::Rgb10A2Unorm => Self::COLOR | Self::BLEND,
+                F::R8Uint
+                | F::Rgba8Uint
+                | F::R16Uint
+                | F::R32Float
+                | F::Rg32Float
+                | F::Rgba32Float
+                | F::R32Uint
+                | F::Rg32Uint
+                | F::Rgba32Uint
+                | F::R32Sint => Self::COLOR,
+                F::D16Unorm | F::D32Float | F::D32FloatS8Uint => Self::DEPTH,
+                _ => 0,
+            };
+            i += 1;
+        }
+        Self(bits)
+    };
+
+    fn has(&self, format: Format, bits: u8) -> bool {
+        self.0[format as usize] & bits == bits
+    }
+}
+
+/// What a device can do, for the checks of a program made on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caps {
+    pub limits: crate::Limits,
+    pub features: crate::GpuFeatures,
+    pub formats: Attachable,
+}
+
+impl Caps {
+    /// [`SimGpu`](crate::SimGpu)'s: the least device's limits and
+    /// formats, and every feature.
+    pub(crate) const SIM: Self = Self {
+        limits: crate::Limits::MINIMUM,
+        features: crate::GpuFeatures::ALL,
+        formats: Attachable::MINIMUM,
+    };
+}
+
 fn gone(what: &str, id: u64) -> GpuError {
     invalid(format!(
         "{what} {id} does not exist (or its scope has closed)"
@@ -383,6 +523,10 @@ mod spv {
     pub const SPEC_CONSTANT: u32 = 50;
     pub const SPEC_CONSTANT_COMPOSITE: u32 = 51;
     pub const DECORATE: u32 = 71;
+    pub const CAPABILITY: u32 = 17;
+    /// Capabilities.
+    pub const VULKAN_MEMORY_MODEL: u32 = 5345;
+    pub const VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
     /// Execution modes.
     pub const LOCAL_SIZE: u32 = 17;
     pub const LOCAL_SIZE_ID: u32 = 38;
@@ -628,8 +772,10 @@ impl Facts<'_> {
 }
 
 /// Checks one stage's words: a module (see [`module`]) with an
-/// `OpEntryPoint` named `entry` for `stage`; for a compute stage, its
-/// workgroup size within `limits` (where seam can evaluate it; where it
+/// `OpEntryPoint` named `entry` for `stage`; that the Vulkan memory model
+/// capabilities it declares are features the device has (else
+/// [`GpuError::Unsupported`]); for a compute stage, its workgroup size
+/// within the device's limits (where seam can evaluate it; where it
 /// cannot, refused if `strict`, the caller's to keep otherwise); and that
 /// each of `constants` the module declares is a 32-bit or `bool` one.
 pub(crate) fn code(
@@ -638,9 +784,10 @@ pub(crate) fn code(
     stage: Stage,
     label: &str,
     constants: &[crate::Constant],
-    limits: &crate::Limits,
+    caps: &Caps,
     strict: bool,
 ) -> Result<(), GpuError> {
+    let limits = &caps.limits;
     let what = format!("program `{label}`");
     let insts: Vec<&[u32]> = instructions(spirv, &what)?.collect();
     let mut others = Vec::new();
@@ -685,6 +832,32 @@ pub(crate) fn code(
         )));
     };
     let facts = Facts { entry: id, insts };
+
+    // A capability the device lacks is undefined behaviour.
+    for (capability, flag, name, field) in [
+        (
+            spv::VULKAN_MEMORY_MODEL,
+            crate::GpuFeatures::MEMORY_MODEL,
+            "VulkanMemoryModel",
+            "MEMORY_MODEL",
+        ),
+        (
+            spv::VULKAN_MEMORY_MODEL_DEVICE_SCOPE,
+            crate::GpuFeatures::MEMORY_MODEL_DEVICE_SCOPE,
+            "VulkanMemoryModelDeviceScope",
+            "MEMORY_MODEL_DEVICE_SCOPE",
+        ),
+    ] {
+        let declared = facts.insts.iter().any(
+            |i| matches!(**i, [w, c] if w & 0xffff == spv::CAPABILITY && c == capability),
+        );
+        if declared && !caps.features.contains(flag) {
+            return Err(GpuError::Unsupported(format!(
+                "{what}: the SPIR-V declares the {name} capability, which this device lacks \
+                 (GpuFeatures::{field})"
+            )));
+        }
+    }
 
     for c in constants {
         for target in facts.spec_ids(c.id) {
@@ -881,10 +1054,12 @@ pub(crate) struct Prepared<'a> {
 /// Checks a program, against the device's `limits`, and readies its code.
 pub(crate) fn create_program<'a>(
     op: &CreateProgram<'a>,
-    limits: &crate::Limits,
+    caps: &Caps,
 ) -> Result<Prepared<'a>, GpuError> {
     let label = op.label;
-    shape(op)?;
+    let limits = &caps.limits;
+    shape(op, limits)?;
+    attachments(op, caps)?;
     descriptors(op, limits)?;
     let (kinds, _) = slots(op);
     let kinds = &kinds;
@@ -911,7 +1086,7 @@ pub(crate) fn create_program<'a>(
         }
         let stage_code = match code_.0 {
             crate::shader::Code::Unchecked(words) => {
-                code(words, entry, stage, label, op.constants, limits, false)?;
+                code(words, entry, stage, label, op.constants, caps, false)?;
                 // Which texture it samples with which sampler is not
                 // known: any with any.
                 for t in of(BindingKind::Texture) {
@@ -925,7 +1100,7 @@ pub(crate) fn create_program<'a>(
             #[cfg(feature = "naga")]
             crate::shader::Code::Checked(shader) => {
                 let mut p = crate::shader::prepare(shader, op, entry, stage, limits, &mut needs)?;
-                code(&p.words, entry, stage, label, &[], limits, true)?;
+                code(&p.words, entry, stage, label, &[], caps, true)?;
                 let words = Cow::Owned(core::mem::take(&mut p.words));
                 for &(t, s) in &p.sampled {
                     filtered.push((first_slot(op, t), first_slot(op, s)));
@@ -1047,8 +1222,44 @@ fn descriptors(op: &CreateProgram<'_>, limits: &crate::Limits) -> Result<(), Gpu
     Ok(())
 }
 
+/// That a draw program's targets are of formats the device draws into
+/// (`COLOR_ATTACHMENT`, and `COLOR_ATTACHMENT_BLEND` for one that
+/// blends) and its depth of one it tests depth in
+/// (`DEPTH_STENCIL_ATTACHMENT`): [`GpuError::Unsupported`] if not.
+fn attachments(op: &CreateProgram<'_>, caps: &Caps) -> Result<(), GpuError> {
+    let ProgramKind::Draw(p) = op.kind else {
+        return Ok(());
+    };
+    let label = op.label;
+    for (slot, t) in p.targets.iter().enumerate() {
+        let Some(t) = t else { continue };
+        if !caps.formats.has(t.format, Attachable::COLOR) {
+            return Err(GpuError::Unsupported(format!(
+                "program `{label}`: this device does not draw into {:?} (target {slot})",
+                t.format
+            )));
+        }
+        if t.blend != crate::Blend::Replace && !caps.formats.has(t.format, Attachable::BLEND) {
+            return Err(GpuError::Unsupported(format!(
+                "program `{label}`: this device does not blend into {:?} (target {slot}); \
+                 use Blend::Replace",
+                t.format
+            )));
+        }
+    }
+    if let Some(d) = p.depth
+        && !caps.formats.has(d.format, Attachable::DEPTH)
+    {
+        return Err(GpuError::Unsupported(format!(
+            "program `{label}`: this device does not test depth in {:?}",
+            d.format
+        )));
+    }
+    Ok(())
+}
+
 /// The checks of a program that are not of its code.
-fn shape(op: &CreateProgram<'_>) -> Result<(), GpuError> {
+fn shape(op: &CreateProgram<'_>, limits: &crate::Limits) -> Result<(), GpuError> {
     let label = op.label;
     if !op.push_constants.is_multiple_of(4) || op.push_constants > 128 {
         return Err(invalid(format!(
@@ -1086,8 +1297,37 @@ fn shape(op: &CreateProgram<'_>) -> Result<(), GpuError> {
                 "program `{label}`: vertex buffer {slot} needs a stride"
             )));
         }
+        if slot as u64 >= u64::from(limits.vertex_bindings) {
+            return Err(invalid(format!(
+                "program `{label}`: vertex buffer {slot} is past the device's {} \
+                 (Limits::vertex_bindings)",
+                limits.vertex_bindings
+            )));
+        }
+        if layout.stride > limits.vertex_stride {
+            return Err(invalid(format!(
+                "program `{label}`: vertex buffer {slot}'s stride of {} bytes is more than the \
+                 device's {} (Limits::vertex_stride)",
+                layout.stride, limits.vertex_stride
+            )));
+        }
         for a in layout.attrs {
-            if a.offset + a.format.size() > layout.stride {
+            if a.location >= limits.vertex_attributes {
+                return Err(invalid(format!(
+                    "program `{label}`: an attribute at location {}, and the device has \
+                     locations 0 to {} (Limits::vertex_attributes)",
+                    a.location,
+                    limits.vertex_attributes.saturating_sub(1)
+                )));
+            }
+            if a.offset > limits.vertex_attribute_offset {
+                return Err(invalid(format!(
+                    "program `{label}`: the attribute at location {} is {} bytes into the \
+                     vertex, more than the device's {} (Limits::vertex_attribute_offset)",
+                    a.location, a.offset, limits.vertex_attribute_offset
+                )));
+            }
+            if u64::from(a.offset) + u64::from(a.format.size()) > u64::from(layout.stride) {
                 return Err(invalid(format!(
                     "program `{label}`: the attribute at location {} runs past vertex buffer {slot}'s stride",
                     a.location
@@ -1139,6 +1379,13 @@ fn shape(op: &CreateProgram<'_>) -> Result<(), GpuError> {
         return Err(invalid(format!(
             "program `{label}`: samples are a power of two, at most 64, not {}",
             p.samples
+        )));
+    }
+    if p.samples > limits.samples {
+        return Err(invalid(format!(
+            "program `{label}` draws {} samples per pixel, more than the device's {} \
+             (Limits::samples)",
+            p.samples, limits.samples
         )));
     }
     if p.raster.restart
@@ -1288,12 +1535,14 @@ pub(crate) fn blit(l: &impl Lookup, op: &crate::BlitImage) -> Result<(), GpuErro
             )));
         }
     }
+    // Signed and unsigned integers do not mix either.
     if src.format.is_integer() != dst.format.is_integer()
+        || (src.format.is_integer() && Class::of(src.format) != Class::of(dst.format))
         || src.format.is_depth() != dst.format.is_depth()
         || (src.format.is_depth() && src.format != dst.format)
     {
         return Err(invalid(format!(
-            "blit: from {:?} to {:?}: integers, depth and colour do not mix",
+            "blit: from {:?} to {:?}: signed and unsigned integers, depth and colour do not mix",
             src.format, dst.format
         )));
     }
@@ -1776,8 +2025,9 @@ pub(crate) fn draw(l: &impl Lookup, op: &Draw<'_>) -> Result<(), GpuError> {
                         v.offset
                     )));
                 }
-                // Vertices past its end read as zeros or bytes of it (`Ash`
-                // turns `robustBufferAccess` on): what an index or an
+                // Vertices past its end are defined (`Ash` turns
+                // `robustBufferAccess` on: bytes of the vertex buffers,
+                // zeros or `(0, 0, 0, x)` vectors): what an index or an
                 // indirect command reaches is not checked.
                 let elements = match step {
                     Step::Vertex if op.index.is_some() => 0,
@@ -1811,6 +2061,9 @@ pub(crate) fn draw(l: &impl Lookup, op: &Draw<'_>) -> Result<(), GpuError> {
                 index.offset
             )));
         }
+        // A direct draw's indices are within the buffer. An indirect
+        // draw's are the GPU's to choose: `Ash` draws one only with
+        // `robustBufferAccess2`, which defines a read past the buffer.
         let needed = index.offset + index.format.size() * (u64::from(op.first) + vertices);
         if op.indirect.is_none() && needed > size {
             return Err(invalid(format!(
@@ -1821,22 +2074,67 @@ pub(crate) fn draw(l: &impl Lookup, op: &Draw<'_>) -> Result<(), GpuError> {
     } else if op.base_vertex != 0 {
         return Err(invalid("draw: a base vertex is for indexed draws"));
     }
-    if let Some(v) = op.viewport
-        && (v.width <= 0.0
-            || v.height == 0.0
-            || !(0.0..=1.0).contains(&v.min_depth)
-            || !(0.0..=1.0).contains(&v.max_depth))
-    {
-        return Err(invalid(
-            "draw: a viewport has a positive width, a height, and depths in [0, 1]",
-        ));
+    if let Some(v) = op.viewport {
+        viewport(l.limits(), &v)?;
     }
-    if let Some(s) = op.scissor
-        && (s.x < 0 || s.y < 0)
-    {
-        return Err(invalid("draw: a scissor starts at x, y of 0 or more"));
+    if let Some(s) = op.scissor {
+        if s.x < 0 || s.y < 0 {
+            return Err(invalid("draw: a scissor starts at x, y of 0 or more"));
+        }
+        // Vulkan's offsets are `i32`s: the far edge must be one too.
+        let max = i64::from(i32::MAX);
+        if i64::from(s.x) + i64::from(s.width) > max || i64::from(s.y) + i64::from(s.height) > max
+        {
+            return Err(invalid(format!(
+                "draw: a scissor's far edge, x + width and y + height, is at most {max}"
+            )));
+        }
     }
     bindings(l, &p, op.bindings, op.push)
+}
+
+/// That a viewport is one the device takes: finite, a positive width and
+/// a height (negative flips it) within [`Limits::viewport`], and every
+/// edge within [`Limits::viewport_bounds`]; depths in [0, 1].
+///
+/// [`Limits::viewport`]: crate::Limits::viewport
+/// [`Limits::viewport_bounds`]: crate::Limits::viewport_bounds
+fn viewport(limits: &crate::Limits, v: &crate::Viewport) -> Result<(), GpuError> {
+    let all = [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth];
+    if !all.iter().all(|f| f.is_finite()) {
+        return Err(invalid(format!(
+            "draw: a viewport's numbers are finite, not {v:?}"
+        )));
+    }
+    if !(0.0..=1.0).contains(&v.min_depth) || !(0.0..=1.0).contains(&v.max_depth) {
+        return Err(invalid("draw: a viewport's depths are in [0, 1]"));
+    }
+    let [mw, mh] = limits.viewport;
+    if v.width <= 0.0 || v.width > mw as f32 {
+        return Err(invalid(format!(
+            "draw: a viewport's width is more than 0 and at most the device's {mw} \
+             (Limits::viewport), not {}",
+            v.width
+        )));
+    }
+    if v.height == 0.0 || v.height.abs() > mh as f32 {
+        return Err(invalid(format!(
+            "draw: a viewport's height is not 0, and at most the device's {mh} either way \
+             (Limits::viewport), not {}",
+            v.height
+        )));
+    }
+    let [lo, hi] = limits.viewport_bounds.map(|b| b as f64);
+    let (x, y) = (f64::from(v.x), f64::from(v.y));
+    let edges = [x, x + f64::from(v.width), y, y + f64::from(v.height)];
+    if edges.iter().any(|&e| e < lo || e > hi) {
+        return Err(invalid(format!(
+            "draw: a viewport's edges are within the device's [{lo}, {hi}] \
+             (Limits::viewport_bounds): x {x}..{}, y {y}..{}",
+            edges[1], edges[3]
+        )));
+    }
+    Ok(())
 }
 
 /// A dmabuf to import: a format this crate reads, one plane, and rows at
@@ -1871,4 +2169,66 @@ pub(crate) fn dmabuf(buf: &crate::drm::Dmabuf, usage: ImageUsage) -> Result<(), 
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header, `OpCapability VulkanMemoryModel` (or the device scope),
+    /// and `OpEntryPoint GLCompute %1 "main"`: what seam reads of a
+    /// rust-gpu module.
+    fn declaring(capability: u32) -> [u32; 12] {
+        [
+            MAGIC,
+            0x0001_0500,
+            0,
+            10,
+            0,
+            (2 << 16) | spv::CAPABILITY,
+            capability,
+            (5 << 16) | spv::ENTRY_POINT,
+            Stage::Compute.model(),
+            1,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ]
+    }
+
+    #[test]
+    fn the_memory_model_needs_the_feature() {
+        let without = Caps {
+            features: crate::GpuFeatures::default(),
+            ..Caps::SIM
+        };
+        for (capability, flag) in [
+            (spv::VULKAN_MEMORY_MODEL, "MEMORY_MODEL"),
+            (
+                spv::VULKAN_MEMORY_MODEL_DEVICE_SCOPE,
+                "MEMORY_MODEL_DEVICE_SCOPE",
+            ),
+        ] {
+            let words = declaring(capability);
+            match code(&words, "main", Stage::Compute, "p", &[], &without, false) {
+                Err(GpuError::Unsupported(why)) => {
+                    assert!(why.contains(&format!("GpuFeatures::{flag})")), "{why}");
+                }
+                other => panic!("not refused: {other:?}"),
+            }
+            code(&words, "main", Stage::Compute, "p", &[], &Caps::SIM, false)
+                .expect("a device with the memory model takes it");
+        }
+    }
+
+    #[test]
+    fn the_least_device_draws_into_what_the_specification_requires() {
+        let m = Attachable::MINIMUM;
+        assert!(m.has(Format::Rgba8Unorm, Attachable::COLOR | Attachable::BLEND));
+        assert!(m.has(Format::R32Float, Attachable::COLOR));
+        assert!(!m.has(Format::R32Float, Attachable::BLEND));
+        assert!(!m.has(Format::Rgba8Snorm, Attachable::COLOR));
+        assert!(m.has(Format::D16Unorm, Attachable::DEPTH));
+        assert!(!m.has(Format::D24UnormS8Uint, Attachable::DEPTH));
+        assert!(!m.has(Format::Bc7Unorm, Attachable::COLOR));
+    }
 }

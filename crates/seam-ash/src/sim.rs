@@ -473,8 +473,10 @@ impl Run<'_> {
     /// bytes, if the program reads that buffer. What lies past the
     /// buffer's end reads as zero bytes, never a panic: an index or an
     /// indirect command may reach past it, which `Ash` makes defined with
-    /// `robustBufferAccess` (it reads as zeros or bytes of the buffer), so
-    /// an emulator reading vertices through this does what a device may.
+    /// `robustBufferAccess` (an attribute read there is one of: bytes of
+    /// the vertex buffers bound, zeros, or a `(0, 0, 0, x)` vector, `x` 0,
+    /// 1 or an integer's largest), so an emulator reading vertices
+    /// through this does what a device may.
     pub fn vertex(&self, slot: usize, n: u32) -> Option<Vec<u8>> {
         let (s, offset, stride) = self.vertex_buffers.get(slot).copied().flatten()?;
         let data = &self.slots[s].data;
@@ -1182,7 +1184,7 @@ impl Perform<BufferAddress> for SimGpu {
 
 impl Perform<Opening<CreateProgram<'_>>> for SimGpu {
     fn perform(&mut self, Opening(op, _): Opening<CreateProgram<'_>>) -> Result<Program, GpuError> {
-        let code = validate::create_program(&op, &Limits::MINIMUM)?;
+        let code = validate::create_program(&op, &validate::Caps::SIM)?;
         let (compute, draw) = match &op.kind {
             ProgramKind::Compute { .. } => (true, None),
             ProgramKind::Draw(p) => (false, Some(DrawInfo::of(p))),

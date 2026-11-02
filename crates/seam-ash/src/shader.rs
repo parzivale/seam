@@ -38,7 +38,12 @@ impl<'a> Spirv<'a> {
     /// execution model), its workgroup size (where it is a literal or a
     /// constant seam evaluates) against [`Limits`](crate::Limits), and that
     /// the specialization constants the program sets are 32-bit or `bool`
-    /// ones; what fails is [`GpuError::Invalid`](crate::GpuError).
+    /// ones, what fails being [`GpuError::Invalid`](crate::GpuError); and
+    /// that the `VulkanMemoryModel` and `VulkanMemoryModelDeviceScope`
+    /// capabilities it declares are features the device has
+    /// ([`GpuFeatures`](crate::GpuFeatures)' `MEMORY_MODEL` and
+    /// `MEMORY_MODEL_DEVICE_SCOPE`), else
+    /// [`GpuError::Unsupported`](crate::GpuError).
     ///
     /// # Safety
     ///
@@ -49,20 +54,26 @@ impl<'a> Spirv<'a> {
     /// promises the following ([`SimGpu`](crate::SimGpu) runs no code, so
     /// a program made on it needs none of it):
     ///
-    /// - the module is valid SPIR-V for Vulkan 1.3 (what
-    ///   `spirv-val --target-env vulkan1.3` accepts), and needs only
-    ///   capabilities, extensions and features the device has and `Ash`
-    ///   enables (`Ash` enables `robustBufferAccess` on every device, and
-    ///   image cube arrays, the Vulkan memory model and buffer device
-    ///   addresses where the device has them, which
-    ///   [`GpuFeatures`](crate::GpuFeatures)' `CUBE_ARRAY`, `MEMORY_MODEL`
-    ///   and `ADDRESSES` report, and no other optional feature a shader
-    ///   uses: not `fragmentStoresAndAtomics`, not `shaderFloat64`);
-    /// - the resources it declares match the program: each is in set 0, at
-    ///   a binding [`CreateProgram::bindings`](crate::CreateProgram) declares,
-    ///   of that [`BindingKind`](crate::BindingKind) and no longer an array
-    ///   than [`CreateProgram::counts`](crate::CreateProgram) says; its push
-    ///   constant block fits in
+    /// - the module is valid SPIR-V for the Vulkan version its target
+    ///   names, at most 1.3 (what `spirv-val --target-env vulkan1.2`
+    ///   accepts, for rust-gpu's recipe, `spirv-unknown-vulkan1.2`), and
+    ///   needs only capabilities, extensions and features the device has
+    ///   and `Ash` enables (`Ash` enables `robustBufferAccess` on every
+    ///   device; and image cube arrays, the Vulkan memory model, its
+    ///   device scope (`vulkanMemoryModelDeviceScope`), buffer device
+    ///   addresses and `robustBufferAccess2` where the device has them,
+    ///   which [`GpuFeatures`](crate::GpuFeatures)' `CUBE_ARRAY`,
+    ///   `MEMORY_MODEL`, `MEMORY_MODEL_DEVICE_SCOPE`, `ADDRESSES` and
+    ///   `ROBUST_BUFFER_ACCESS_2` report; and no other optional feature a
+    ///   shader uses: not `fragmentStoresAndAtomics`, not
+    ///   `shaderFloat64`). The memory model's capabilities seam checks;
+    ///   the rest is the caller's;
+    /// - the resources the named entry point uses match the program: each
+    ///   is in set 0, at a binding
+    ///   [`CreateProgram::bindings`](crate::CreateProgram) declares, of
+    ///   that [`BindingKind`](crate::BindingKind) and no longer an array
+    ///   than [`CreateProgram::counts`](crate::CreateProgram) says; its
+    ///   push constant block fits in
     ///   [`CreateProgram::push_constants`](crate::CreateProgram) bytes; and
     ///   the resources bound when it runs are what it reads them as (image
     ///   dimensions, arrays, sample counts, formats; buffers at least as
@@ -72,12 +83,13 @@ impl<'a> Spirv<'a> {
     ///   `Ash` turns on, for vertex buffers, bounds those to bound uniform
     ///   and storage buffers too, but not to images, nor through buffer
     ///   addresses, and seam does not lean on it);
-    /// - its workgroup size is within the device's
+    /// - where its workgroup size is one seam cannot evaluate (a
+    ///   `LocalSizeId` or `WorkgroupSize` from a specialization constant
+    ///   expression), it is within the device's
     ///   [`Limits::workgroup_size`](crate::Limits) and
-    ///   [`Limits::workgroup_invocations`](crate::Limits), where it is one
-    ///   seam cannot evaluate (a `LocalSizeId` or `WorkgroupSize` from a
-    ///   specialization constant expression), and its workgroup memory is
-    ///   within [`Limits::workgroup_memory`](crate::Limits);
+    ///   [`Limits::workgroup_invocations`](crate::Limits) (one seam
+    ///   evaluates, it checks); and its workgroup memory is within
+    ///   [`Limits::workgroup_memory`](crate::Limits);
     /// - specialized with the program's
     ///   [`constants`](crate::CreateProgram), it is still valid;
     /// - in a draw program, the vertex stage's inputs are fed by the
@@ -86,10 +98,10 @@ impl<'a> Spirv<'a> {
     ///   stage, of the same type.
     ///
     /// rust-gpu's output is valid SPIR-V (`spirv-builder` runs `spirv-val`
-    /// on what it writes), but it declares the Vulkan memory model, so it
-    /// runs only where `GpuFeatures::MEMORY_MODEL` is; the rest is the
-    /// shader's author's to keep. naga cannot read rust-gpu's modules, so
-    /// they have no checked path.
+    /// on what it writes), and declares the Vulkan memory model, which
+    /// seam checks the device has (`GpuFeatures::MEMORY_MODEL`); the rest
+    /// is the shader's author's to keep. naga cannot read rust-gpu's
+    /// modules, so they have no checked path.
     #[allow(unsafe_code)] // A promise: see above.
     pub const unsafe fn new_unchecked(words: &'a [u32]) -> Self {
         Self(Code::Unchecked(words))

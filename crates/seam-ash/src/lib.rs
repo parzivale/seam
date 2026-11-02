@@ -182,7 +182,7 @@
 //!
 //! What else the device decides is checked too, `SimGpu` deciding as the
 //! least device does ([`Limits::MINIMUM`], and the formats every device
-//! filters):
+//! filters and draws into):
 //!
 //! - **Bindings, when a program is made**: counted by kind, an array's
 //!   every element, against [`Limits::stage_descriptors`],
@@ -196,18 +196,55 @@
 //!   modifier) the device filters linearly. For a [`Bind::Texture`] the
 //!   sampler is the one a [`Shader`] samples it with, or, for unchecked
 //!   code, which does not say, any [`Bind::Sampler`] bound with it.
-//! - **Draws**: vertex and index buffers are bound within them. A direct,
-//!   non-indexed draw's vertices are within its vertex buffers; those
+//! - **Draw programs, when they are made**: each colour target's format
+//!   is one the device draws into (`COLOR_ATTACHMENT`), and blends into
+//!   (`COLOR_ATTACHMENT_BLEND`) where its [`Blend`] is not
+//!   [`Blend::Replace`], and the depth format one it tests depth in
+//!   (`DEPTH_STENCIL_ATTACHMENT`): else [`GpuError::Unsupported`]
+//!   (`Ash` asks the device; [`SimGpu`] takes the formats the
+//!   specification requires, and of the depth formats it requires one of
+//!   each pair from, the 32-bit float ones, so refuses
+//!   `D24UnormS8Uint`). Its samples are at most [`Limits::samples`]; its
+//!   vertex buffers' slots below [`Limits::vertex_bindings`], their
+//!   strides at most [`Limits::vertex_stride`], their attributes'
+//!   locations below [`Limits::vertex_attributes`] and offsets at most
+//!   [`Limits::vertex_attribute_offset`].
+//! - **Draws**: vertex and index buffers are bound within them. A direct
+//!   draw's indices are within its index buffer, and a direct,
+//!   non-indexed draw's vertices within its vertex buffers. The vertices
 //!   reached through indices or an indirect command are not checked on
 //!   the CPU, so `Ash` turns on `robustBufferAccess` (it opens only a
-//!   device that has it): a vertex past a buffer's end reads as zeros or
-//!   bytes of the buffer, not undefined behaviour. It costs some GPU
-//!   speed on some devices, and is why it is on. [`SimGpu`]'s emulators
-//!   read vertices the same way ([`Run::vertex`]). The GPU reads an
-//!   indirect command's first instance too, which a device without
-//!   `drawIndirectFirstInstance` does not define unless it is 0: there
-//!   ([`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`]) indirect draws fail
-//!   with [`GpuError::Unsupported`].
+//!   device that has it): a vertex attribute read past a vertex buffer's
+//!   end is not undefined behaviour, but, as the specification has it,
+//!   one of: values from anywhere within the vertex buffers bound, zeros,
+//!   or a vector of zeros whose last component is any of 0, 1 or (for
+//!   integers) the largest positive value (`(0, 0, 0, x)`), converted to
+//!   the attribute's format. `robustBufferAccess` does not cover index
+//!   reads, and an indirect command's indices are the GPU's to choose: so
+//!   `Ash` turns on `robustBufferAccess2` where the device has it
+//!   ([`GpuFeatures::ROBUST_BUFFER_ACCESS_2`]), which defines an index
+//!   read past the index buffer, and where it does not, an indexed
+//!   indirect draw fails with [`GpuError::Unsupported`]. Robust access
+//!   costs some GPU speed on some devices. [`SimGpu`]'s emulators read
+//!   vertices past a buffer as zeros ([`Run::vertex`]), and indices past
+//!   one as 0 ([`Run::indices`]).
+//!   The GPU reads an indirect command's first instance too, which a
+//!   device without `drawIndirectFirstInstance` does not define unless it
+//!   is 0: there ([`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`]) indirect
+//!   draws fail with [`GpuError::Unsupported`]. A [`Draw::viewport`] is
+//!   finite, at most [`Limits::viewport`] wide and tall (its height not
+//!   0, negative to flip it), its edges within
+//!   [`Limits::viewport_bounds`], its depths in [0, 1]; a
+//!   [`Draw::scissor`] starts at 0 or more, and its far edges (`x +
+//!   width`, `y + height`) are at most `i32::MAX`.
+//! - **An image bound twice**: an image bound to one dispatch or draw as
+//!   a storage image ([`Bind::StorageImage`]) and sampled too
+//!   ([`Bind::Texture`], [`Bind::Sampled`]) is in Vulkan's `GENERAL`
+//!   layout for it, every descriptor of it saying so: what the shader
+//!   reads of texels it writes in the same dispatch is the shader's to
+//!   order, as with a storage image read and written.
+//! - **Blits**: between formats of the same kind: colour, depth (of the
+//!   same format), or integers of the same signedness.
 //!
 //! # Drawing
 //!
@@ -344,11 +381,12 @@
 //! // On the GPU: its SPIR-V. naga does not read rust-gpu's modules, so they
 //! // take the unchecked way.
 //! let words = bytes_u32(include_bytes!("shaders.spv"));
-//! // SAFETY: rust-gpu's output, which `spirv-builder` runs `spirv-val` on,
-//! // so valid SPIR-V; it declares the Vulkan memory model, which this
-//! // device has (`GpuFeatures::MEMORY_MODEL`); its one resource is a storage
-//! // buffer at set 0, binding 0, read within its length, in workgroups of
-//! // 64 (within every device's limits), as the program says.
+//! // SAFETY: rust-gpu's output, which `spirv-builder` runs `spirv-val` on
+//! // (for vulkan1.2), so valid SPIR-V; the `double` entry point's one
+//! // resource is a storage buffer at set 0, binding 0, read within its
+//! // length, as the program says. (Its workgroup size of 64, a literal,
+//! // and the Vulkan memory model it declares, against
+//! // `GpuFeatures::MEMORY_MODEL`, seam checks.)
 //! let spirv = unsafe { Spirv::new_unchecked(&words) };
 //! CreateProgram::compute("double", spirv, "double", &[BindingKind::StorageBuffer]);
 //!
@@ -366,14 +404,16 @@
 //! keeps its maths in plain functions both sides call, and its emulator
 //! samples with [`Run::sample`]. `Ash` turns on the Vulkan memory model
 //! where the device has it ([`GpuFeatures::MEMORY_MODEL`]), which
-//! rust-gpu's shaders declare: they run only there.
+//! rust-gpu's shaders declare: they run only there, and a program made
+//! from one on a device without it fails with [`GpuError::Unsupported`].
 //!
 //! What is the caller's to keep with rust-gpu's modules is the rest of
 //! [`Spirv::new_unchecked`]'s contract: `spirv-builder` runs `spirv-val`,
-//! so the module is valid SPIR-V; past seam's cheap checks, nothing checks
-//! that its resources, workgroup size and accesses fit the program and
-//! the device. That is the shader's author's to keep, as it is in C++
-//! with glslang.
+//! so the module is valid SPIR-V; seam checks a literal workgroup size
+//! (`threads(64)`) against the device's limits, and the memory model
+//! against its features; past those cheap checks, nothing checks that its
+//! resources and accesses fit the program and the device. That is the
+//! shader's author's to keep, as it is in C++ with glslang.
 //!
 //! # In a program
 //!
@@ -596,10 +636,10 @@ flags! {
         ADDRESSES = 6;
         /// Occlusion queries count samples, not only whether any passed.
         PRECISE_OCCLUSION = 7;
-        /// The Vulkan memory model (SPIR-V's `VulkanMemoryModel`), which
-        /// rust-gpu's shaders declare: code given to
-        /// [`Spirv::new_unchecked`] that declares it runs only where this
-        /// is.
+        /// The Vulkan memory model (SPIR-V's `VulkanMemoryModel`
+        /// capability, Vulkan's `vulkanMemoryModel`), which rust-gpu's
+        /// shaders declare: a program whose code declares it is refused
+        /// with [`GpuError::Unsupported`] where this is not.
         MEMORY_MODEL = 8;
         /// Indirect draws ([`Draw::indirect`]), whose commands each give a
         /// first instance (Vulkan's `drawIndirectFirstInstance`). The GPU
@@ -608,6 +648,21 @@ flags! {
         /// 0: so there every indirect draw fails with
         /// [`GpuError::Unsupported`].
         DRAW_INDIRECT_FIRST_INSTANCE = 9;
+        /// Robust buffer access 2 (`VK_EXT_robustness2`'s
+        /// `robustBufferAccess2`), which `Ash` turns on where the device
+        /// has it: it defines an index read past the index buffer, which
+        /// `robustBufferAccess` does not. The indices an indexed indirect
+        /// draw reads are the GPU's to choose, past any check seam could
+        /// make, so there every indexed indirect draw
+        /// ([`Draw::indexed`] with [`Draw::indirect`]) fails with
+        /// [`GpuError::Unsupported`]. Direct indexed draws are checked on
+        /// the CPU, and need it not.
+        ROBUST_BUFFER_ACCESS_2 = 10;
+        /// Device-scope operations under the Vulkan memory model (SPIR-V's
+        /// `VulkanMemoryModelDeviceScope` capability, Vulkan's
+        /// `vulkanMemoryModelDeviceScope`): a program whose code declares
+        /// it is refused with [`GpuError::Unsupported`] where this is not.
+        MEMORY_MODEL_DEVICE_SCOPE = 11;
     }
 
     /// What a device's subgroups (waves, warps) can do across their
@@ -1871,10 +1926,14 @@ impl<'a> Draw<'a> {
 
     /// Draws what the command at `offset` of `buffer` says: see
     /// [`Indirect`]. The GPU reads the command: on `Ash`, only on a device
-    /// with [`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`] (else
-    /// [`GpuError::Unsupported`]), and the vertices its indices or counts
-    /// reach past a vertex buffer read as zeros or bytes of the buffer
-    /// (see [What is checked](crate#what-is-checked)).
+    /// with [`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`], and for an
+    /// indexed draw only on one with
+    /// [`GpuFeatures::ROBUST_BUFFER_ACCESS_2`], which defines the indices
+    /// it reads past the index buffer (else [`GpuError::Unsupported`]).
+    /// The vertices its indices or counts reach past a vertex buffer read
+    /// as `robustBufferAccess` has it: bytes of the vertex buffers, zeros,
+    /// or `(0, 0, 0, x)` vectors (see
+    /// [What is checked](crate#what-is-checked)).
     #[must_use]
     pub const fn indirect(self, buffer: Buffer, offset: u64) -> Self {
         self.indirect_many(buffer, offset, 1, 0)
@@ -2131,9 +2190,15 @@ pub struct GpuInfo {
 /// depends on these, [`SimGpu`] against its own, [`Limits::MINIMUM`]: a
 /// [`Dispatch`]'s workgroups against [`workgroups`](Self::workgroups); a
 /// program's workgroup size against [`workgroup_size`](Self::workgroup_size)
-/// and [`workgroup_invocations`](Self::workgroup_invocations) (and a
+/// and [`workgroup_invocations`](Self::workgroup_invocations) (a
+/// [`Shader`]'s always, unchecked code's where seam can evaluate it: a
+/// literal, or constants and specialization constants), and a
 /// [`Shader`]'s workgroup memory against
-/// [`workgroup_memory`](Self::workgroup_memory)); a program's bindings,
+/// [`workgroup_memory`](Self::workgroup_memory); a draw program's samples
+/// against [`samples`](Self::samples) and its vertex buffers against the
+/// `vertex_*` limits, when it is made, and a draw's viewport against
+/// [`viewport`](Self::viewport) and
+/// [`viewport_bounds`](Self::viewport_bounds); a program's bindings,
 /// counted by kind, against [`stage_descriptors`](Self::stage_descriptors),
 /// [`set_descriptors`](Self::set_descriptors) and
 /// [`bindings_per_stage`](Self::bindings_per_stage), when it is made; and
@@ -2186,8 +2251,27 @@ pub struct Limits {
     /// The most bindings of each kind in a program's descriptor set (it
     /// has one: `maxDescriptorSet*`).
     pub set_descriptors: DescriptorLimits,
-    /// The most samples per pixel of a colour target.
+    /// The most samples per pixel of a colour target: a
+    /// [`DrawPipeline::samples`] past it fails when the program is made.
     pub samples: u32,
+    /// The widest and tallest viewport (`maxViewportDimensions`): a
+    /// [`Draw::viewport`] wider, or taller either way, fails.
+    pub viewport: [u32; 2],
+    /// Where a viewport's edges may be, each way (`viewportBoundsRange`,
+    /// rounded inwards to whole pixels): a [`Draw::viewport`] reaching
+    /// past it fails.
+    pub viewport_bounds: [i32; 2],
+    /// The most vertex attributes: their locations are below it
+    /// (`maxVertexInputAttributes`).
+    pub vertex_attributes: u32,
+    /// The most vertex buffers: their slots are below it
+    /// (`maxVertexInputBindings`).
+    pub vertex_bindings: u32,
+    /// The furthest an attribute starts into its vertex, in bytes
+    /// (`maxVertexInputAttributeOffset`).
+    pub vertex_attribute_offset: u32,
+    /// The largest vertex stride, in bytes (`maxVertexInputBindingStride`).
+    pub vertex_stride: u32,
     /// How many invocations a subgroup has.
     pub subgroup_size: u32,
     /// What subgroups do in compute shaders.
@@ -2246,6 +2330,12 @@ impl Limits {
             storage_images: 24,
         },
         samples: 4,
+        viewport: [4096, 4096],
+        viewport_bounds: [-8192, 8191],
+        vertex_attributes: 16,
+        vertex_bindings: 16,
+        vertex_attribute_offset: 2047,
+        vertex_stride: 2048,
         subgroup_size: 1,
         subgroup_ops: SubgroupOps::BASIC,
     };

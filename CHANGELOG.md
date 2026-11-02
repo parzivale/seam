@@ -1,130 +1,106 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
+
+Shader code is checked before a driver sees it: `Shader` (naga) is the
+safe way to make a GPU program, and raw SPIR-V is `unsafe`. Both GPU
+handlers refuse what Vulkan leaves undefined, a deterministic deadlock
+names the seed that replays it, the compiler's notes stop misleading on a
+root, and the docs are corrected throughout.
 
 ### Breaking
 
 - `seam-ash`: raw SPIR-V is `unsafe`. `ProgramKind::Compute`,
-  `CreateProgram::compute` and `DrawPipeline` take a `Spirv<'_>`, not
-  `&[u32]`. The safe way is `Shader` (new feature `naga`, on by default,
-  and part of `seam`'s `ash`): `Shader::from_wgsl` compiles WGSL and
-  `Shader::from_spirv` reads SPIR-V, naga validating either; a program
-  made from `shader.spirv()` is checked against the program and the
-  device (resources, push constants, workgroup size and memory, vertex
+  `CreateProgram::compute` and `DrawPipeline` (its `vertex` and `fragment`)
+  take a `Spirv<'_>`, not `&[u32]`. The safe way is `Shader`:
+  `Shader::from_wgsl` compiles WGSL and `Shader::from_spirv` reads SPIR-V,
+  naga validating either. A program made from `shader.spirv()` (or
+  `Spirv::from(&shader)`) is checked against the program and the device
+  (resources, push constants, workgroup size and memory, vertex
   attributes, targets, the stages' interface, and what is bound each time
-  it runs), its specialization constants are set by naga, and naga writes
-  the SPIR-V the driver gets, every access bounds-checked. Anything else
-  (rust-gpu's modules, which naga does not read; binding arrays, combined
-  image samplers, buffer addresses) is `unsafe { Spirv::new_unchecked(words) }`,
-  whose `# Safety` says what the caller promises. Migration: `&spirv` from
-  naga's WGSL becomes `Shader::from_wgsl(src)?` and `shader.spirv()`;
-  other words become `unsafe { Spirv::new_unchecked(&words) }` with a
-  `SAFETY` comment. `DispatchIndirect::new` is `unsafe` (the counts the GPU
-  reads must be within `Limits::workgroups`), and its `buffer` and
-  `offset` are read with methods. `GpuFeatures::MEMORY_MODEL` says
-  whether a device runs modules declaring the Vulkan memory model, as
-  rust-gpu's do. `Ash` opens only a device with `robustBufferAccess`, and turns it
-  on (an index past a vertex buffer is otherwise undefined; it costs some
-  GPU speed). Indirect draws need `drawIndirectFirstInstance`
-  (`GpuFeatures::DRAW_INDIRECT_FIRST_INSTANCE`), else fail with
-  `Unsupported`. `Limits` gains `stage_descriptors` and `set_descriptors`
-  (a new `DescriptorLimits`); `Run::vertex` reads a vertex as robust
-  access does, zeros past the buffer.
+  it runs); naga sets its specialization constants and writes the SPIR-V
+  the driver gets, with every access bounds-checked. What naga cannot read
+  or check (rust-gpu's modules; binding arrays, combined image samplers,
+  buffer addresses) is `unsafe { Spirv::new_unchecked(words) }`, whose
+  `# Safety` says what the caller promises.
+  Migration: naga's WGSL becomes `Shader::from_wgsl(src)?` and
+  `shader.spirv()`; other words, try `Shader::from_spirv(&words)?` first,
+  and only if naga refuses them write `unsafe { Spirv::new_unchecked(&words) }`
+  with a `SAFETY` comment.
+- `seam-ash` depends on naga (feature `naga`, on by default; `seam`'s
+  `ash` turns it on). Without it there is no `Shader`, only
+  `Spirv::new_unchecked`.
+- `seam-ash`: `DispatchIndirect::new` is `unsafe` (the counts the GPU reads
+  must be within `Limits::workgroups`); its `buffer` and `offset` are
+  methods, not fields.
+- `seam-ash`: `Ash` opens only a device with `robustBufferAccess` and turns
+  it on (a vertex index past its buffers is otherwise undefined; it costs
+  some GPU speed); a device without it is skipped. It turns on
+  `robustBufferAccess2` where the device has it, and indexed indirect
+  draws are `Unsupported` where not. Indirect draws need
+  `drawIndirectFirstInstance`, else fail with `Unsupported`.
+- `seam-ash`: `Limits` gains `stage_descriptors` and `set_descriptors` (a
+  new `DescriptorLimits`), `viewport`, `viewport_bounds`,
+  `vertex_attributes`, `vertex_bindings`, `vertex_attribute_offset` and
+  `vertex_stride`, so a struct literal of it breaks. `GpuFeatures` gains
+  `MEMORY_MODEL`, `MEMORY_MODEL_DEVICE_SCOPE`,
+  `DRAW_INDIRECT_FIRST_INSTANCE` and `ROBUST_BUFFER_ACCESS_2`.
+- `seam-ash`: work both handlers now refuse (see Fixes) fails where it
+  succeeded before. On `SimGpu` too, against `Limits::MINIMUM`: shader code
+  `&[]`, which the examples passed to it, is refused, so give simulated
+  tests real code (a `Shader`, or the real words).
 
 ### Fixes
 
-- `seam-ash`: safe calls could reach Vulkan undefined behaviour (see
-  Breaking for what is now `unsafe`). Every program's code, checked or
-  not, is checked before Vulkan sees it: it must be SPIR-V (magic,
-  version, header, and every instruction's length), the named entry point
-  must exist for the stage's execution model (and may not hold a NUL;
-  names in errors are quoted, unprintable bytes escaped), a compute
-  shader's workgroup size (literal, or from constants seam evaluates) must
-  be within `Limits::workgroup_size` and `Limits::workgroup_invocations`,
-  and the specialization constants a program sets must be 32-bit or
-  `bool` ones in the module (they were all given to Vulkan as 4 bytes);
-  and a dispatch's `groups` must be within `Limits::workgroups`. Both
-  `Ash` and `SimGpu` refuse a failure with `GpuError::Invalid`, through
-  the same checks, so the simulation refuses what the device would (and
-  its indirect dispatches check the counts as it runs, which `Ash`
-  cannot). Shader code `&[]`, which examples passed to the simulation, is
-  now refused. Also refused, by both: a program with more bindings of a kind
-  than a stage or a descriptor set takes (`Limits::stage_descriptors`,
-  `set_descriptors`, `bindings_per_stage`); a uniform or storage buffer
-  bound past `Limits::uniform_buffer_range` or `storage_buffer_range`; an
-  image sampled with a `Filter::Linear` sampler in a format (or dmabuf
-  modifier) the device does not filter linearly (`SimGpu`: those every
-  device filters); vertex and index buffers bound at or past their end.
-  `SimGpu`'s `Run::indices` reads an index past its buffer as 0, not a
-  panic.
+- `seam-ash`: safe calls could reach Vulkan undefined behaviour. Every
+  program's code, checked or not, must be SPIR-V (magic, version, header,
+  every instruction's length) with the named entry point for the stage's
+  execution model (no NUL in the name; names in errors are quoted), a
+  compute workgroup size seam can evaluate within `workgroup_size` and
+  `workgroup_invocations`, 32-bit or `bool` specialization constants
+  (all were given to Vulkan as 4 bytes), and no Vulkan memory model on a
+  device without it. Also refused: a dispatch's `groups` past
+  `workgroups`; more bindings of a kind than a stage or set takes; a
+  buffer bound past `uniform_buffer_range` or `storage_buffer_range`, or
+  at or past its end; a linear sampler on a format the device does not
+  filter linearly; viewports that are not finite or past
+  `viewport`/`viewport_bounds`, and scissors overflowing `i32`; vertex
+  input past its limits; colour targets and depth formats the device
+  cannot render or blend to (`Unsupported`); blits between signed and
+  unsigned integer formats; and more samples than the device takes. An
+  image bound as a texture and a storage image at once is bound in
+  `GENERAL` throughout. `Ash` and `SimGpu` share these checks
+  (`GpuError::Invalid` unless the device lacks a feature); `SimGpu` also
+  checks indirect dispatch counts as it runs, which `Ash` cannot, reads an
+  index past its buffer as 0 rather than panicking, and gains `Run::vertex`,
+  which reads a vertex as robust access does.
 - `seam-test`: a deadlock on the deterministic runtime or threads names its
   schedule seed and how to replay it, as the testing guide said it did:
-  `(schedule seed 7; replay with Threads::with_seed(sim, 7))`.
-  `Runtime::seed` and `Threads::seed` give it too. A world file's `seed`
-  without seam-test's `random` feature names seam's feature as well.
-- The compiler's notes for a missing capability no longer mislead on a
-  root. A root missing a scope's route said to "add a `Provide<..>`
-  bound"; it now also says to list the acquisition's key under the part
-  that should serve it. And where the notes suggested `impl Capability`,
-  they say that is for a handler, and that for a root the part serving the
-  effect lacks the form (a natively async query also needing its
-  delegating `AsyncPerform`).
+  ``(schedule seed 7; replay with `Threads::with_seed(sim, 7)`)``
+  (`Runtime::with_seed` on the runtime). `Runtime::seed` and
+  `Threads::seed` return it. A world-file block whose seam-test feature is
+  off names seam's feature as well.
+- `seam-core`: the compiler's notes for a missing capability no longer
+  mislead on a root. A root missing a scope's route said to "add a
+  `Provide<..>` bound"; it now also says to list the acquisition's key
+  under the part that should serve it. Where the notes suggested
+  `impl Capability`, they say that is for a handler, and that for a root
+  the part serving the effect lacks the form.
 
 ### Documentation
 
-- The guide to effects of your own says how to give an operation a
-  timeout: `TimesOut` on the operation, `Timeout<Op>` on each handler that
-  can cut it off safely, and what "safely" means.
-- `Wait` says that a timed wait which gives up has still closed the child's
-  standard input.
-- What the docs got wrong: `seam-rand` and `seam-uuid` called `Std`'s
-  randomness the operating system's (it is std's keyed hasher, not
-  cryptographic: v4 UUIDs from `Std` are not unguessable tokens);
-  `world_files`' example did not compile; testing said `Sim` implements
-  every operation (only those of the enabled features); the log example
-  emptied its file each time; the example store's type was wrong; and
-  `unsafe` is allowed in seam-ash too, for Vulkan. `Timeout` and
-  `TimesOut` say what a handler's timed impl promises, and the guide shows
-  a timed operation that breaks it (a request sent before its reply is
-  awaited) and how not to.
-- The guide to effects of your own gains natively async handlers.
-- Roots are described as what they are: wiring, the one value that builds
-  a program's world and routes each operation to the part that answers it.
-  The docs had called a root a grant restricting a core; what a core can
-  do is what its bounds name.
-- The async guide uses `block_on_multi_thread` for multithreaded runtimes
-  (it had `block_on`, which is current-thread), and gains an accept loop
-  with `SpawnWith`, a timed read in a `Send` bound, and the runtime's
-  sockets, end of run and `AsyncSim` helpers. "Capability" is defined
-  where it is first used, getting started says where tests go and how to
-  run them, core's front page states when the lift applies, and the
-  handler crates say how to choose between them and what their features
-  do.
-- More that was wrong: where seam-ash allows `unsafe` (also without its
-  `ash` feature, for swapchains and window handles); which handlers time
-  which operations (no child writes; no child reads or `CtrlC` on std;
-  smol, seam-futures and seam-notify too); helper names the README gave
-  without their `_async`/`_send`; that a feature left off gives the same
-  error as a missing part (it gives an unresolved path); that a natively
-  async handler implements the timed async forms on top of the sync one
-  (instead of it: both conflict); and seam-tokio's front-page example,
-  which said `Send` but was not. The roots guide and README quote the
-  compiler's real messages for a missing route. Handler authors learn
-  where an operation's outcome type is, that a read-only request is safe
-  to cut off, that a handler built on another capability times its waits
-  through it, and how to name a store whose types cannot be inferred.
-- Claims that oversold, corrected: a schedule can reach any interleaving
-  and each seed picks one, so sweeping seeds explores many, not all; and
-  some handlers and helpers do allocate (the costs guide says which).
-  What seam is compares it with mockall, turmoil, loom, madsim and
-  shuttle, saying where each is better, and lists the costs to weigh
-  (Rust 1.99, long bounds, compile time, breaking minor releases, and
-  libraries that do their own I/O sitting outside the seam). seam-ash
-  says what both GPU handlers check and what they cannot, how to compile
-  WGSL with naga, how entry points are named, that `groups` counts
-  workgroups, and what rust-gpu needs. Testing distinguishes the schedule's
-  seed from the random numbers', shows the deadlock message, and the async
-  guide shows a worker pool sharing a receiver.
+- Corrected: `Std`'s randomness is std's keyed hasher, not cryptographic,
+  so v4 UUIDs from `Std` are not unguessable tokens; roots are wiring, not
+  a grant restricting a core (what a core can do is what its bounds name);
+  the async guide's multithreaded runtime is `block_on_multi_thread`; a
+  seed sweep explores many interleavings, not all; which handlers time
+  which operations; where `unsafe` is allowed, and the `unsafe` functions a
+  caller may write; and examples that did not compile.
+- New: timeouts for your own operations (`TimesOut`, `Timeout<Op>`, and
+  what a timed impl promises), natively async handlers, a costs guide,
+  seam-ash's checks, WGSL through naga and what rust-gpu needs, seeds and
+  replaying a failure, sharing a receiver between workers, a comparison
+  with mockall, turmoil, loom, madsim and shuttle, and the costs to weigh.
 
 ## 0.8.0
 

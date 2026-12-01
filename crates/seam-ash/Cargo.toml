@@ -32,8 +32,8 @@ seam-ash-shaders = { path = "shaders" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-# memfds as fake dmabufs.
-rustix = { workspace = true, features = ["std", "fs"] }
+# memfds made real dmabufs through udmabuf.
+rustix = { workspace = true, features = ["std", "fs", "param"] }
 
 [features]
 default = ["ash", "naga"]
